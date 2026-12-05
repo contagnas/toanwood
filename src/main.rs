@@ -1,5 +1,6 @@
-#![cfg_attr(all(windows, toanwood_portable), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, toanwood_windows_app), windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
 mod launcher;
 mod server;
 mod session;
@@ -261,6 +262,7 @@ fn run() -> Result<()> {
         print!("{HELP}");
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
     if args.command == "register-launch" {
         return launcher::register();
     }
@@ -357,7 +359,6 @@ fn run() -> Result<()> {
                 port,
                 open_browser: args.command != "serve",
                 reuse_existing: activated || args.command == "open" && args.values.is_empty(),
-                register_launch: cfg!(toanwood_portable) && !activated && port == 44100,
                 start_audio: start,
                 web_root: args.values.get("web-root").map(PathBuf::from),
                 extra_origins: std::env::var("TOANWOOD_ALLOWED_ORIGINS")

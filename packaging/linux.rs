@@ -3,11 +3,52 @@ use goblin::elf::{
     Elf,
     header::{EM_AARCH64, EM_X86_64},
 };
+use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
-pub fn append_requirements(script: &mut String, arch: &str, executable: &Path) -> Result<()> {
+pub fn package(
+    downloads: &Path,
+    script: &mut String,
+    platform: &str,
+    executable: &Path,
+) -> Result<()> {
+    let (arch, variant) = if let Some(arch) = platform.strip_prefix("linux_musl_") {
+        (arch, "static")
+    } else {
+        (
+            platform
+                .strip_prefix("linux_")
+                .ok_or("Invalid Linux platform")?,
+            "system",
+        )
+    };
     let binary = fs::read(executable)?;
     let elf = parse(&binary, arch)?;
+    let checksum = Sha256::digest(&binary);
+    let mut settings = format!("{variant}_checksum='{checksum:x}'");
+    if variant == "static" {
+        if elf.interpreter.is_some() || !elf.libraries.is_empty() {
+            return Err("The static Linux download requires dynamic linking".into());
+        }
+    } else {
+        let (interpreter, glibc, libraries) = requirements(&elf)?;
+        settings.push_str(&format!(
+            "\n        linker='{interpreter}'\n        minimum_glibc='{glibc}'\n        libraries='{libraries}'"
+        ));
+    }
+    let placeholder = format!("@{arch}_{variant}@").to_ascii_uppercase();
+    if !script.contains(&placeholder) {
+        return Err(format!("Unexpected or duplicate Linux build {platform}").into());
+    }
+    *script = script.replace(&placeholder, &settings);
+    fs::copy(
+        executable,
+        downloads.join(format!("toanwood-local-linux-{arch}-{variant}")),
+    )?;
+    Ok(())
+}
+
+fn requirements<'a>(elf: &Elf<'a>) -> Result<(&'a str, String, String)> {
     let interpreter = elf.interpreter.ok_or("Missing Linux interpreter")?;
     let loader = interpreter.rsplit('/').next().unwrap();
     let libraries = elf
@@ -32,7 +73,7 @@ pub fn append_requirements(script: &mut String, arch: &str, executable: &Path) -
         return Err("Unexpected Linux interpreter or library name".into());
     }
 
-    let mut minimum = [0, 0, 0];
+    let mut minimum = [0u32; 3];
     let requirements = elf
         .verneed
         .as_ref()
@@ -66,26 +107,11 @@ pub fn append_requirements(script: &mut String, arch: &str, executable: &Path) -
     if major == 0 {
         return Err("No glibc versions found in Linux executable".into());
     }
-    let version = format!("{major}.{minor}.{patch}");
-    let libraries = libraries.join(" ");
-    let arch = arch.to_ascii_uppercase();
-    for (name, value) in [
-        ("INTERPRETER", interpreter),
-        ("LIBRARIES", libraries.as_str()),
-        ("GLIBC", version.as_str()),
-    ] {
-        *script = script.replace(&format!("@{name}_{arch}@"), value);
-    }
-    Ok(())
-}
-
-pub fn verify_static(executable: &Path, arch: &str) -> Result<()> {
-    let binary = fs::read(executable)?;
-    let elf = parse(&binary, arch)?;
-    if elf.interpreter.is_some() || !elf.libraries.is_empty() {
-        return Err("The portable Linux download requires dynamic linking".into());
-    }
-    Ok(())
+    Ok((
+        interpreter,
+        format!("{major}.{minor}.{patch}"),
+        libraries.join(" "),
+    ))
 }
 
 fn parse<'a>(binary: &'a [u8], arch: &str) -> Result<Elf<'a>> {

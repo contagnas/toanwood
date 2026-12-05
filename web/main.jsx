@@ -203,32 +203,15 @@ function Diagnostics({ state }) {
   </>;
 }
 
-function AudioSetup({ state, control, enableBrowserLaunch }) {
-  const [launchRegistration, setLaunchRegistration] = useState(null);
-  async function registerLaunch() {
-    setLaunchRegistration({ pending: true });
-    try {
-      await enableBrowserLaunch();
-      setLaunchRegistration({ message: "Browser launch enabled." });
-    } catch (error) {
-      setLaunchRegistration({ error: error.message });
-    }
-  }
+function AudioSetup({ state, control }) {
   const config = state.config;
   const native = state.kind === "native";
-  const launchError = launchRegistration?.error ?? state.launch_registration_error;
   const route = patch => control({ action: "route", config: { ...config, ...patch } });
   const defaultId = native ? "default" : "";
   const buffers = native ? [32, 64, 128, 256, 512, 1024, 2048] : [128, 256, 0];
   if (config.buffer_frames > 0 && !buffers.includes(config.buffer_frames)) buffers.push(config.buffer_frames);
   return <aside className="setup" aria-labelledby="setup-title">
     <h2 id="setup-title">Audio setup</h2>
-    {enableBrowserLaunch && (state.can_register_launch || launchRegistration) && <div>
-      {state.can_register_launch &&
-        <button type="button" disabled={launchRegistration?.pending} onClick={registerLaunch}>{launchError ? "Retry browser launch setup" : "Enable launch from browser"}</button>}
-      {(launchError || launchRegistration?.message) &&
-        <p className="hint" data-error={Boolean(launchError)} role="status">{launchError || launchRegistration.message}</p>}
-    </div>}
     {native && <label>Audio backend <select value={config.backend ?? "default"} disabled={state.busy} onChange={event =>
       route({ backend: event.target.value, input: defaultId, output: defaultId, channel: 0 })}>
       <option value="default">System default</option>
@@ -311,7 +294,7 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
           openCatalog={(slot, source) => setCatalog({ slot, source })} perform={perform} />)}</ol>
         <div className="endpoint"><span aria-hidden="true" />Audio output</div>
       </section>
-      <AudioSetup state={state} control={control} enableBrowserLaunch={engine.enableBrowserLaunch} />
+      <AudioSetup state={state} control={control} />
     </main>
     {catalog && <Catalog {...catalog} engine={engine} onClose={() => setCatalog(null)} />}
   </>;

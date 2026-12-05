@@ -7,8 +7,7 @@ installer puts the executable under `$XDG_DATA_HOME/toanwood/bin` and adds a
 desktop entry. It checks the system loader and shared libraries before downloading
 either the system build with ALSA, JACK, and PulseAudio or the static PulseAudio build.
 PipeWire works through its PulseAudio service with either build or through
-JACK with the system build. To choose the static build explicitly, use
-`curl -fsSL https://toanwood.com/install.sh | bash -s -- --portable`.
+JACK with the system build.
 
 On the hosted page, choose **Connect local audio**. If the engine is stopped,
 the button opens `toanwood://start` and waits for the engine to respond.
@@ -79,7 +78,6 @@ include an `error` string. Poll `/state` for playback and diagnostics updates.
 | `GET /hello` | Public discovery, including `app: "toanwood"` and `version: 1` |
 | `GET /state` | Rig names, scenes, selected captures, routing, levels, analysis and scan results |
 | `GET /devices?backend=default` | Native backend names and the devices for the requested backend |
-| `POST /launch-handler` | Register the Windows or Linux launch link from the authenticated local UI |
 | `POST /control` | Apply a control action and return the updated state |
 | `POST /capture?preset=0&scene=0&slot=1&name=example.nam` | Import the raw NAM or WAV body using `application/octet-stream` |
 | `GET /catalog/session` | TONE3000 account and pending authorization status |

@@ -249,9 +249,6 @@ export function createNativeEngine({ origin, token }, disconnected) {
 
   return {
     store, catalog,
-    enableBrowserLaunch: origin === location.origin
-      ? () => send("/launch-handler", { method: "POST" })
-      : null,
     async start() {
       const current = await send("/state");
       if (!current.requested && !current.playing) await change("/control", { data: { action: "play" } });

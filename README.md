@@ -176,8 +176,7 @@ Xcode from the host. Grant microphone permission when prompted.
 
 **Dry**, **Clean**, **Crunch**, and **Room** are the built-in starter rigs.
 They run offline. The demo command generates a short plucked-note signal for
-checking a rig. ToanWood archives use ToanWood effect identifiers. Older
-SoundShed presets need to be rebuilt with imported NAM and WAV files.
+checking a rig. ToanWood archives use ToanWood effect identifiers.
 
 The audio graph supports parallel routing, mixing, stereo panning, bypass, EQ,
 compression, saturation, modulation, delay, reverb, and pitch effects.

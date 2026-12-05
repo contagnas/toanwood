@@ -46,7 +46,6 @@ pub struct Options {
     pub port: u16,
     pub open_browser: bool,
     pub reuse_existing: bool,
-    pub register_launch: bool,
     pub start_audio: bool,
     pub web_root: Option<PathBuf>,
     pub extra_origins: Vec<String>,
@@ -70,7 +69,6 @@ struct Native {
     search: Option<scan::Search>,
     reports: Vec<scan::InputReport>,
     search_status: Option<String>,
-    launch_registration_error: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -372,9 +370,6 @@ impl Native {
             "error": session.error, "storage_error": workspace.as_ref().and_then(|w| w.error.as_ref()).or(settings.error.as_ref()),
             "input_db": input_db, "output_db": output_db, "muted": session.controls.mute.load(Ordering::Relaxed),
             "preset": preset, "scene": scene, "rigs": racks, "captures": captures,
-            "can_register_launch": cfg!(any(windows, target_os = "linux"))
-                && (!cfg!(toanwood_portable) || self.launch_registration_error.is_some()),
-            "launch_registration_error": self.launch_registration_error,
             "standard_chain": library.uses_standard_chain(*preset, *scene),
             "amp_kind": library.nam_at(*preset, *scene, RigSlot::Amp).map(|(_, kind)| kind),
             "stock_amp": library.stock_amp_label(*preset, *scene),
@@ -576,21 +571,6 @@ impl App {
                     .is_some_and(|value| secret_eq(value, &self.token));
                 if !valid {
                     return failure(401, "Connect to the local audio server first.");
-                }
-                if request.method() == &Method::Post && api_path == "/launch-handler" {
-                    if header(request, "Sec-Fetch-Site") != Some("same-origin") {
-                        return failure(
-                            403,
-                            "Open the local ToanWood page to enable browser launch.",
-                        );
-                    }
-                    let result = crate::launcher::register();
-                    self.native.lock().unwrap().launch_registration_error =
-                        result.as_ref().err().map(ToString::to_string);
-                    return match result {
-                        Ok(()) => response(200, json!({"registered":true})),
-                        Err(error) => failure(400, error),
-                    };
                 }
                 match self.api(request, api_path, &params) {
                     Ok(value) => response(200, value),
@@ -813,15 +793,6 @@ fn open_local_ui(address: &str) {
     }
 }
 
-fn register_launch(enabled: bool) -> Option<String> {
-    if enabled && let Err(error) = crate::launcher::register() {
-        let message = format!("Could not set up browser launch. {error}");
-        eprintln!("{message}");
-        return Some(message);
-    }
-    None
-}
-
 pub fn run(mut setup: Setup, options: Options) -> Result<()> {
     let server = match Server::http(SocketAddrV4::new(Ipv4Addr::LOCALHOST, options.port)) {
         Ok(server) => Arc::new(server),
@@ -832,7 +803,6 @@ pub fn run(mut setup: Setup, options: Options) -> Result<()> {
                     .is_some_and(|error| error.kind() == io::ErrorKind::AddrInUse)
                 && is_running(options.port) =>
         {
-            register_launch(options.register_launch);
             if options.open_browser {
                 open_local_ui(&format!("http://127.0.0.1:{}/", options.port));
             }
@@ -861,7 +831,6 @@ pub fn run(mut setup: Setup, options: Options) -> Result<()> {
             search: None,
             reports: vec![],
             search_status: None,
-            launch_registration_error: register_launch(options.register_launch),
         }),
         catalog: Catalog::new(),
         port,

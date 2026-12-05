@@ -92,16 +92,15 @@ binary(
 )
 
 binary(
-    name = "toanwood_portable",
+    name = "toanwood_windows_app",
     srcs = APP_SRCS,
     crate_root = "src/main.rs",
     compile_data = APP_DATA,
     rustc_env = APP_ENV,
-    rustc_flags = ["--cfg=toanwood_portable"] + WINDOWS_FLAGS,
+    rustc_flags = ["--cfg=toanwood_windows_app"] + WINDOWS_FLAGS,
     deps = APP_DEPS,
     tags = ["manual"],
     target_compatible_with = select({
-        ":linux": [],
         ":windows": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
@@ -110,7 +109,7 @@ binary(
 production_release(
     name = "production",
     desktop = ":toanwood",
-    portable = ":toanwood_portable",
+    windows_app = ":toanwood_windows_app",
     mac_launcher = "//packaging:macos_launcher",
     web = "//web:shared_dist",
     plist = "//packaging:Info.plist",

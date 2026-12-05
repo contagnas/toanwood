@@ -2,12 +2,9 @@
 
 use toanwood::Result;
 
-#[cfg(target_os = "linux")]
 const ENTRY: &str = "toanwood-local.desktop";
-#[cfg(target_os = "linux")]
 const SCHEME: &str = "x-scheme-handler/toanwood";
 
-#[cfg(target_os = "linux")]
 pub fn register() -> Result<()> {
     use std::{io::Write, process::Command};
 
@@ -66,7 +63,6 @@ pub fn register() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn refresh_mime_cache(applications: &std::path::Path) -> Result<()> {
     use std::{fs, io, io::Write, process::Command};
 
@@ -126,42 +122,4 @@ fn refresh_mime_cache(applications: &std::path::Path) -> Result<()> {
         }
         Ok(())
     })
-}
-
-#[cfg(windows)]
-pub fn register() -> Result<()> {
-    use std::{os::windows::process::CommandExt, path::PathBuf, process::Command};
-
-    let executable = std::env::current_exe()?;
-    let registry =
-        PathBuf::from(std::env::var_os("SystemRoot").ok_or("No Windows system directory.")?)
-            .join("System32/reg.exe");
-    let key = r"HKCU\Software\Classes\toanwood";
-    let command_key = format!(r"{key}\shell\open\command");
-    let command = format!("\"{}\" \"%1\"", executable.display());
-    for (path, name, value) in [
-        (key, ["", "/ve"], "URL:ToanWood Local"),
-        (key, ["/v", "URL Protocol"], ""),
-        (&command_key, ["", "/ve"], command.as_str()),
-    ] {
-        let output = Command::new(&registry)
-            .args(["add", path])
-            .args(name.into_iter().filter(|name| !name.is_empty()))
-            .args(["/t", "REG_SZ", "/d", value, "/f"])
-            .creation_flags(0x08000000)
-            .output()?;
-        if !output.status.success() {
-            return Err(format!(
-                "Windows couldn’t register the launch link. {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-pub fn register() -> Result<()> {
-    Err("Open the ToanWood Local application bundle to set up browser launch.".into())
 }

@@ -1,7 +1,6 @@
 mod installers;
 mod linux;
 
-use sha2::{Digest, Sha256};
 use std::{
     env,
     error::Error,
@@ -44,21 +43,8 @@ fn main() -> Result<()> {
     while let Some(platform) = args.next() {
         let engine = args.next().ok_or("Missing app binary")?;
         match platform.to_str().ok_or("Invalid target platform")? {
-            "linux_musl_x86_64" | "linux_musl_aarch64" => {
-                let arch = platform.to_str().unwrap().trim_start_matches("linux_musl_");
-                linux::verify_static(&engine, arch)?;
-                fs::copy(
-                    engine,
-                    downloads.join(format!("toanwood-local-linux-{arch}")),
-                )?;
-            }
-            "linux_x86_64" | "linux_aarch64" => {
-                let arch = platform.to_str().unwrap().trim_start_matches("linux_");
-                linux::append_requirements(&mut script, arch, &engine)?;
-                fs::copy(
-                    engine,
-                    downloads.join(format!("toanwood-local-linux-{arch}-system-audio")),
-                )?;
+            platform if platform.starts_with("linux_") => {
+                linux::package(&downloads, &mut script, platform, &engine)?;
             }
             "windows_x86_64" => {
                 installers::windows(&downloads, &engine, &site)?;
@@ -81,17 +67,11 @@ fn main() -> Result<()> {
         &intel.ok_or("Missing Intel Mac build")?,
         &arm.ok_or("Missing Apple silicon build")?,
     )?;
-    for (name, placeholder) in [
-        ("x86_64", "@SHA256_X86_64@"),
-        ("aarch64", "@SHA256_AARCH64@"),
-        ("x86_64-system-audio", "@SHA256_SYSTEM_X86_64@"),
-        ("aarch64-system-audio", "@SHA256_SYSTEM_AARCH64@"),
-    ] {
-        let executable = downloads.join(format!("toanwood-local-linux-{name}"));
-        script = script.replace(
-            placeholder,
-            &format!("{:x}", Sha256::digest(fs::read(executable)?)),
-        );
+    if script
+        .lines()
+        .any(|line| line.trim_start().starts_with('@'))
+    {
+        return Err("Missing Linux build for installer".into());
     }
     fs::write(site.join("install.sh"), script)?;
     Ok(())

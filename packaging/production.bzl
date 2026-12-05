@@ -1,4 +1,4 @@
-"""Assemble the web release and portable audio apps in one build graph."""
+"""Assemble the website and desktop installers in one build graph."""
 
 def _platforms(names):
     return {
@@ -6,20 +6,25 @@ def _platforms(names):
         for name in names
     }
 
-def _desktop_impl(_settings, _attr):
+def _macos_impl(_settings, _attr):
     return _platforms(["macos_x86_64", "macos_aarch64"])
 
-def _portable_impl(_settings, _attr):
+def _desktop_impl(_settings, _attr):
     return _platforms([
         "linux_x86_64",
         "linux_aarch64",
         "linux_musl_x86_64",
         "linux_musl_aarch64",
-        "windows_x86_64",
+        "macos_x86_64",
+        "macos_aarch64",
     ])
 
+def _windows_impl(_settings, _attr):
+    return _platforms(["windows_x86_64"])
+
 _desktop = transition(implementation = _desktop_impl, inputs = [], outputs = ["//command_line_option:platforms"])
-_portable = transition(implementation = _portable_impl, inputs = [], outputs = ["//command_line_option:platforms"])
+_macos = transition(implementation = _macos_impl, inputs = [], outputs = ["//command_line_option:platforms"])
+_windows = transition(implementation = _windows_impl, inputs = [], outputs = ["//command_line_option:platforms"])
 
 def _production_impl(ctx):
     site = ctx.actions.declare_directory(ctx.label.name)
@@ -31,7 +36,7 @@ def _production_impl(ctx):
     args.add(ctx.file.downloads)
     args.add(ctx.file.download_script)
     args.add(ctx.file.linux_script)
-    for name, app in sorted(ctx.split_attr.desktop.items() + ctx.split_attr.portable.items()):
+    for name, app in sorted(ctx.split_attr.desktop.items() + ctx.split_attr.windows_app.items()):
         exe = app[DefaultInfo].files_to_run.executable
         inputs.append(exe)
         args.add(name)
@@ -53,8 +58,8 @@ production_release = rule(
     implementation = _production_impl,
     attrs = {
         "desktop": attr.label(cfg = _desktop, mandatory = True),
-        "portable": attr.label(cfg = _portable, mandatory = True),
-        "mac_launcher": attr.label(cfg = _desktop, mandatory = True),
+        "windows_app": attr.label(cfg = _windows, mandatory = True),
+        "mac_launcher": attr.label(cfg = _macos, mandatory = True),
         "web": attr.label(mandatory = True, allow_single_file = True),
         "plist": attr.label(mandatory = True, allow_single_file = True),
         "downloads": attr.label(mandatory = True, allow_single_file = True),
