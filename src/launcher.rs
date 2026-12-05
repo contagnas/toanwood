@@ -5,6 +5,7 @@ use toanwood::Result;
 #[cfg(target_os = "linux")]
 pub fn register() -> Result<()> {
     let dirs = directories::BaseDirs::new().ok_or("No user data directory is available.")?;
+    std::fs::create_dir_all(dirs.config_dir())?;
     let executable = std::env::current_exe()?;
     let path = executable
         .to_str()
@@ -31,15 +32,19 @@ pub fn register() -> Result<()> {
         use std::io::Write;
         Ok(file.write_all(entry.as_bytes())?)
     })?;
+    const ENTRY: &str = "toanwood-local.desktop";
+    const SCHEME: &str = "x-scheme-handler/toanwood";
     let status = std::process::Command::new("xdg-mime")
-        .args([
-            "default",
-            "toanwood-local.desktop",
-            "x-scheme-handler/toanwood",
-        ])
+        .args(["default", ENTRY, SCHEME])
         .status()?;
     if !status.success() {
         return Err("The desktop could not set ToanWood as the launch link handler.".into());
+    }
+    let current = std::process::Command::new("xdg-mime")
+        .args(["query", "default", SCHEME])
+        .output()?;
+    if !current.status.success() || String::from_utf8_lossy(&current.stdout).trim() != ENTRY {
+        return Err("The desktop did not register the ToanWood launch link.".into());
     }
     Ok(())
 }
