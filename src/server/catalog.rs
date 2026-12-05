@@ -36,13 +36,22 @@ struct State {
 }
 
 impl State {
-    fn poll(&mut self) {
+    fn poll(&mut self, store: Option<&LoginStore>) {
         let Some(pending) = &self.pending else { return };
         match pending.result.try_recv() {
             Ok(result) => {
                 self.pending = None;
                 match result {
                     Ok(Some((client, user, tone))) => {
+                        if let Some(previous) = &self.client
+                            && let Err(error) = previous.forget()
+                        {
+                            self.error = Some(error.to_string());
+                            return;
+                        }
+                        if let Some(store) = store {
+                            client.remember(store.clone());
+                        }
                         self.client = Some(client);
                         self.user = Some(user);
                         self.selected_tone = tone;
@@ -89,6 +98,7 @@ impl State {
 
 pub struct Catalog {
     key: String,
+    store: Option<LoginStore>,
     state: Mutex<State>,
 }
 
@@ -128,7 +138,8 @@ impl Catalog {
             .filter(|key| !key.trim().is_empty())
             .unwrap_or_else(|| tone3000::DEFAULT_CLIENT_ID.into());
         let mut state = State::default();
-        if let Some(store) = LoginStore::find(&key) {
+        let store = LoginStore::find(&key);
+        if let Some(store) = store.clone() {
             let key = key.clone();
             let _ = state.launch(move |cancel| {
                 let Some(client) = Client::restore(key, store)? else {
@@ -143,13 +154,14 @@ impl Catalog {
         }
         Self {
             key,
+            store,
             state: Mutex::new(state),
         }
     }
 
     fn client(&self) -> Result<Client> {
         let mut state = self.state.lock().unwrap();
-        state.poll();
+        state.poll(self.store.as_ref());
         state
             .client
             .clone()
@@ -183,7 +195,7 @@ impl Catalog {
         match (method, path) {
             (Method::Get, "/catalog/session") => {
                 let mut state = self.state.lock().unwrap();
-                state.poll();
+                state.poll(self.store.as_ref());
                 Ok(json!({
                     "busy": state.pending.is_some(), "user": state.user, "tone_id": state.selected_tone,
                     "error": state.error.as_ref().cloned().or_else(|| state.client.as_ref()?.login_error()),
@@ -200,7 +212,6 @@ impl Catalog {
                 };
                 let flow = BrowserFlow::begin(&self.key, purpose)?;
                 let url = flow.url.clone();
-                let store = LoginStore::find(&self.key);
                 self.state.lock().unwrap().launch(move |cancel| {
                     let Some((client, tone)) = flow.finish(cancel)? else {
                         return Ok(None);
@@ -208,9 +219,6 @@ impl Catalog {
                     let user = client.user()?;
                     if cancel.load(Ordering::Relaxed) {
                         return Ok(None);
-                    }
-                    if let Some(store) = store {
-                        client.remember(store);
                     }
                     Ok(Some((client, user, tone)))
                 })?;
@@ -222,12 +230,11 @@ impl Catalog {
             }
             (Method::Post, "/catalog/signout") => {
                 let mut state = self.state.lock().unwrap();
-                state.poll();
                 state.cancel();
-                if let Some(client) = state.client.take() {
+                if let Some(client) = &state.client {
                     client.forget()?;
                 }
-                if let Some(store) = LoginStore::find(&self.key) {
+                if let Some(store) = &self.store {
                     store.forget()?;
                 }
                 *state = State::default();

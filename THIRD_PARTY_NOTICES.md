@@ -14,6 +14,7 @@ Dependencies retain their upstream licenses:
 | Component | License | Use |
 | --- | --- | --- |
 | React and React DOM | MIT | Browser interface |
+| Zod | MIT | Validation of web API messages and browser storage |
 | tiny_http | MIT OR Apache-2.0 | Loopback HTTP control |
 | ctrlc | MIT OR Apache-2.0 | Graceful server shutdown |
 | webbrowser | MIT OR Apache-2.0 | Open the local UI |

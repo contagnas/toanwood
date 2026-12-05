@@ -21,31 +21,6 @@
 <button type="button" id="cancel">Cancel</button>
 <p id="result" role="status"></p>
 </main>
-<script type="module">
-  const params = new URLSearchParams(location.search);
-  const origin = params.get("origin");
-  const state = params.get("state");
-  const allow = document.getElementById("allow");
-  const result = document.getElementById("result");
-  document.getElementById("origin").textContent = origin || "";
-  document.getElementById("cancel").onclick = () => window.close();
-  allow.disabled = !origin || !state || !window.opener;
-  if (allow.disabled) result.textContent = "Open this window from the ToanWood page you want to connect.";
-  allow.onclick = async () => {
-    allow.disabled = true;
-    try {
-      const response = await fetch(`/api/v1/bootstrap?${new URLSearchParams({ origin })}`, {
-        headers: { "X-ToanWood-Client": "1" }, credentials: "omit",
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error);
-      window.opener.postMessage({ type: "toanwood-pair", state, token: data.token }, origin);
-      result.textContent = "Paired. You can return to ToanWood.";
-    } catch (error) {
-      result.textContent = error.message;
-      allow.disabled = false;
-    }
-  };
-</script>
+<script type="module" src="/pair.js"></script>
 </body>
 </html>

@@ -6,7 +6,7 @@ use std::{
 
 use crate::Result;
 
-const VERSION: &str = "0.2.1";
+const VERSION: &str = "0.2.2";
 const NAME: &str = "ToanWood Local";
 const ID: &str = "com.toanwood.local";
 
@@ -88,6 +88,11 @@ pub fn macos(
     use embala_pkg::{FileSpec, PkgSpec};
     let engine = site.join(".macos-engine");
     let launcher = site.join(".macos-launcher");
+    let manifest = site.join(".macos-info.plist");
+    fs::write(
+        &manifest,
+        fs::read_to_string(plist)?.replace("@VERSION@", VERSION),
+    )?;
     universal([&intel.0, &arm.0], &engine)?;
     universal([&intel.1, &arm.1], &launcher)?;
     let spec = PkgSpec {
@@ -98,7 +103,7 @@ pub fn macos(
         install_location: "/Applications".into(),
         enable_user_home: false,
         files: [
-            ("Info.plist", plist.to_owned(), 0o644),
+            ("Info.plist", manifest.clone(), 0o644),
             ("MacOS/ToanWoodLocal", launcher.clone(), 0o755),
             ("MacOS/toanwood", engine.clone(), 0o755),
             ("Resources/LICENSE", site.join("LICENSE"), 0o644),
@@ -121,5 +126,6 @@ pub fn macos(
     embala_pkg::build(&spec, &downloads.join("toanwood-local-macos.pkg"))?;
     fs::remove_file(engine)?;
     fs::remove_file(launcher)?;
+    fs::remove_file(manifest)?;
     Ok(())
 }

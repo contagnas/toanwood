@@ -1,10 +1,11 @@
-module(name = "toanwood", version = "0.1.0")
+module(name = "toanwood")
 
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_rust", version = "0.70.0")
 bazel_dep(name = "rules_cc", version = "0.2.17")
 bazel_dep(name = "aspect_rules_esbuild", version = "0.27.1")
 bazel_dep(name = "aspect_rules_js", version = "3.4.0")
+bazel_dep(name = "aspect_rules_ts", version = "3.10.1")
 bazel_dep(name = "bazel_lib", version = "3.7.0")
 bazel_dep(name = "hermetic_cc_toolchain", version = "4.3.0")
 
@@ -17,6 +18,10 @@ npm.npm_translate_lock(
     pnpm_lock = "//web:pnpm-lock.yaml",
 )
 use_repo(npm, "npm")
+
+typescript = use_extension("@aspect_rules_ts//ts:extensions.bzl", "typescript")
+typescript.deps(version_from = "//web:package.json")
+use_repo(typescript, "npm_typescript")
 
 single_version_override(
     module_name = "hermetic_cc_toolchain",

@@ -296,14 +296,22 @@ impl Native {
                 if !(0.0..=1.0).contains(&mix) {
                     return Err("Reverb mix must be between zero and one".into());
                 }
-                self.edit_rig(
-                    Target {
-                        preset,
-                        scene,
-                        slot: 3,
-                    },
-                    |l, _| l.set_reverb_mix(preset, scene, mix),
-                )?;
+                let selected = (setup.preset, setup.scene) == (preset, scene);
+                let revision = setup.session.library.revision(preset, scene);
+                let live = selected
+                    && self.play
+                    && !self.pending
+                    && setup
+                        .session
+                        .can_update_mix(preset, scene, &setup.config, revision);
+                let library = Arc::make_mut(&mut setup.session.library);
+                library.set_reverb_mix(preset, scene, mix)?;
+                let updated = library.revision(preset, scene);
+                if live && updated != revision {
+                    setup.session.set_reverb_mix(mix, updated);
+                } else if selected && self.play && updated != revision {
+                    self.pending = true;
+                }
             }
             Action::Analysis { enabled, reference } => {
                 if !(400.0..=480.0).contains(&reference) {
@@ -450,8 +458,11 @@ fn embedded_asset(name: &str) -> Option<&'static [u8]> {
     files!(
         "index.html",
         "app.js",
+        "pair.js",
+        "tone3000-callback.js",
         "style.css",
         "worklet.js",
+        "dsp-worker.js",
         "browser_dsp.wasm",
         "tone3000-logo.png",
         "tone3000-callback.html",

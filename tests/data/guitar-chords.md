@@ -67,9 +67,3 @@ bazel test //:engine_test --test_arg=recorded_guitar_evaluation --test_arg=--ign
 bazel test //:engine_test --test_arg=recorded_guitar_evaluation --test_arg=--ignored --test_arg=--nocapture --test_env=TOANWOOD_CHORD_EVAL_SPLIT=held-out --test_output=all
 bazel test //:engine_test --test_arg=inspect_recorded_spectrum --test_arg=--ignored --test_arg=--nocapture --test_output=all
 ```
-
-For fixture maintenance only, `python3 tests/data/fetch_guitar_chords.py
---ffmpeg /path/to/ffmpeg --output /tmp/guitar-chords.zip` fetches the pinned
-sources and regenerates the archive. It refuses to overwrite an existing file.
-This script is never run by Bazel. The vendored archive keeps builds/tests
-hermetic and offline; ffmpeg/Python are not runtime or build dependencies.

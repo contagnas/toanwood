@@ -114,7 +114,7 @@ production_release(
     web = "//web:shared_dist",
     plist = "//packaging:Info.plist",
     downloads = "//packaging:downloads.html",
-    download_script = "//packaging:downloads.js",
+    download_script = "//web:downloads",
     linux_script = "//packaging:install.sh",
     tags = ["manual"],
 )

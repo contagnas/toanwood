@@ -1,11 +1,13 @@
+import type { AudioConfig, InputDevice } from "./types.ts";
+
 const SAMPLE_RATE = 48000;
 const captureSettings = {
   channelCount: { ideal: 2 }, sampleRate: { ideal: SAMPLE_RATE },
   echoCancellation: false, noiseSuppression: false, autoGainControl: false,
 };
 
-export async function openInput(context, deviceId, latency) {
-  const constraints = { ...captureSettings };
+export async function openInput(context: AudioContext, deviceId: string, latency?: number) {
+  const constraints: MediaTrackConstraints = { ...captureSettings };
   if (deviceId) constraints.deviceId = { exact: deviceId };
   if (latency !== undefined) constraints.latency = { ideal: latency };
   const stream = await navigator.mediaDevices.getUserMedia({ audio: constraints, video: false });
@@ -29,33 +31,49 @@ export async function openInput(context, deviceId, latency) {
   }
 }
 
-export function releaseInput(input) {
+export type OpenInput = Awaited<ReturnType<typeof openInput>>;
+
+export function releaseInput(input?: OpenInput) {
   if (!input) return;
   input.source.disconnect();
   input.splitter.disconnect();
   input.stream.getTracks().forEach(track => track.stop());
 }
 
-export function createInputMeters({ refreshDevices, publish, selected }) {
-  let devices = [];
-  let defaultAlias;
-  let active;
-  let scan;
-  let timer;
-  const channelCounts = new Map();
+interface MeterScan {
+  context: AudioContext;
+  probes: Map<string, OpenInput>;
+  failed: Set<string>;
+  pending: Set<string>;
+  ready: boolean;
+}
+
+interface MeterOptions {
+  refreshDevices(): Promise<void>;
+  publish(inputs: InputDevice[]): void;
+  selected(): Pick<AudioConfig, "input" | "channel">;
+}
+
+export function createInputMeters({ refreshDevices, publish, selected }: MeterOptions) {
+  let devices: { id: string; label: string }[] = [];
+  let defaultAlias: string | undefined;
+  let active: { id: string; input: OpenInput } | undefined;
+  let scan: MeterScan | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const channelCounts = new Map<string, number>();
   const samples = new Float32Array(4096);
 
-  function key(id) {
+  function key(id: string) {
     return id || defaultAlias || "";
   }
 
-  function inputFor(id) {
+  function inputFor(id: string) {
     const deviceId = key(id);
     const input = active && deviceId === key(active.id) ? active.input : scan?.probes.get(deviceId);
     return input?.track.readyState === "live" ? input : undefined;
   }
 
-  function meterLevel(analyser) {
+  function meterLevel(analyser?: AnalyserNode) {
     if (!analyser) return 0;
     analyser.getFloatTimeDomainData(samples);
     let peak = 0;
@@ -69,14 +87,14 @@ export function createInputMeters({ refreshDevices, publish, selected }) {
     if (selection.input && !items.some(device => device.id === selection.input)) {
       items.push({ id: selection.input, label: "Saved input" });
     }
-    const levels = new Map();
+    const levels = new Map<OpenInput, number[]>();
     publish(items.map(({ id, label }) => {
       const input = inputFor(id);
       if (input && !levels.has(input)) levels.set(input, input.analysers.map(meterLevel));
       const count = input?.count ?? channelCounts.get(key(id))
         ?? (id === selection.input ? selection.channel + 1 : 1);
       return {
-        id, label, count, levels: levels.get(input) ?? [],
+        id, label, count, levels: input ? levels.get(input) ?? [] : [],
         unavailable: !input && Boolean(scan?.failed.has(key(id))),
       };
     }));
@@ -91,7 +109,7 @@ export function createInputMeters({ refreshDevices, publish, selected }) {
     draw();
   }
 
-  async function probe(current, id, failedIsFatal = false) {
+  async function probe(current: MeterScan, id: string, failedIsFatal = false) {
     if (scan !== current || current.pending.has(id) || inputFor(id)) return;
     current.pending.add(id);
     try {
@@ -129,11 +147,11 @@ export function createInputMeters({ refreshDevices, publish, selected }) {
       }
     }
     for (const id of wanted) {
-      if (!current.failed.has(id)) probe(current, id);
+      if (!current.failed.has(id)) void probe(current, id);
     }
   }
 
-  function setDevices(all) {
+  function setDevices(all: MediaDeviceInfo[]) {
     const inputs = all.filter(device => device.kind === "audioinput" && device.deviceId);
     const fallback = inputs.find(device => device.deviceId === "default");
     defaultAlias = fallback?.groupId
@@ -146,7 +164,7 @@ export function createInputMeters({ refreshDevices, publish, selected }) {
     draw();
   }
 
-  function setPlayback(id, input) {
+  function setPlayback(id = "", input?: OpenInput) {
     active = input ? { id, input } : undefined;
     if (input) channelCounts.set(key(id), input.count);
     updateProbes();
@@ -166,10 +184,10 @@ export function createInputMeters({ refreshDevices, publish, selected }) {
 
   async function startScan() {
     if (scan || !navigator.mediaDevices?.getUserMedia || typeof AudioContext === "undefined") return;
-    let current;
+    let current: MeterScan | undefined;
     try {
       const context = new AudioContext({ sinkId: { type: "none" } });
-      current = { context, probes: new Map(), failed: new Set(), pending: new Set() };
+      current = { context, probes: new Map(), failed: new Set(), pending: new Set(), ready: false };
       scan = current;
       resume();
       if (!active && !devices.length) await probe(current, "", true);

@@ -59,8 +59,9 @@ impl Engine {
         Ok(())
     }
 
-    fn process(&mut self, input_db: f32, output_db: f32, muted: bool) {
+    fn process(&mut self, input_db: f32, output_db: f32, muted: bool, reverb_mix: f32) {
         let Some(graph) = &mut self.graph else { return };
+        graph.set_reverb_mix(reverb_mix);
         let input_target = db(input_db);
         let output_target = if muted { 0.0 } else { db(output_db) };
         for sample in &mut self.input {
@@ -168,6 +169,6 @@ pub extern "C" fn error_size() -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn process_block(input_db: f32, output_db: f32, muted: u32) {
-    with_engine(|engine| engine.process(input_db, output_db, muted != 0));
+pub extern "C" fn process_block(input_db: f32, output_db: f32, muted: u32, reverb_mix: f32) {
+    with_engine(|engine| engine.process(input_db, output_db, muted != 0, reverb_mix));
 }

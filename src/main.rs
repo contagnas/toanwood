@@ -250,7 +250,9 @@ fn render(library: &Library, preset: usize, scene: usize, args: &Args) -> Result
     Ok(())
 }
 fn run() -> Result<()> {
-    if let Some(directory) = std::env::var_os("BUILD_WORKING_DIRECTORY") {
+    if let Some(directory) = std::env::var_os("TOANWOOD_WORKING_DIRECTORY")
+        .or_else(|| std::env::var_os("BUILD_WORKING_DIRECTORY"))
+    {
         std::env::set_current_dir(directory)?;
     }
     let mut args = Args::parse()?;
@@ -395,9 +397,50 @@ fn run() -> Result<()> {
 }
 fn main() {
     if let Err(error) = run() {
-        eprintln!("ToanWood: {error}");
+        let message = format!("ToanWood could not start. {error}");
+        #[cfg(any(target_os = "macos", all(windows, toanwood_windows_app)))]
+        let message = startup_diagnostics(message);
+        eprintln!("{message}");
+        #[cfg(all(windows, toanwood_windows_app))]
+        show_startup_error(&message);
         std::process::exit(1);
     }
+}
+
+#[cfg(any(target_os = "macos", all(windows, toanwood_windows_app)))]
+fn startup_diagnostics(message: String) -> String {
+    use std::io::Write;
+
+    let Some(dirs) = directories::BaseDirs::new() else {
+        return message;
+    };
+    let log = dirs
+        .state_dir()
+        .unwrap_or_else(|| dirs.data_local_dir())
+        .join("toanwood/startup-error.log");
+    match settings::write_private_file(&log, |file| Ok(writeln!(file, "{message}")?)) {
+        Ok(()) => format!("{message}\n\nDiagnostic log: {}", log.display()),
+        Err(error) => format!("{message}\n\nCould not write the diagnostic log: {error}"),
+    }
+}
+
+#[cfg(all(windows, toanwood_windows_app))]
+fn show_startup_error(message: &str) {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            owner: *mut c_void,
+            text: *const u16,
+            caption: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+    let text: Vec<_> = message.encode_utf16().chain([0]).collect();
+    let caption: Vec<_> = "ToanWood Local".encode_utf16().chain([0]).collect();
+    // The strings remain NUL-terminated and live for the duration of the dialog.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10) };
 }
 
 #[cfg(test)]

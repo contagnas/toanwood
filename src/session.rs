@@ -26,11 +26,16 @@ enum Command {
         config: Config,
         library: Arc<Library>,
     },
+    ReverbMix {
+        mix: f32,
+        revision: u64,
+    },
     Stop,
     Shutdown,
 }
 enum Event {
     Started(Active),
+    ReverbMix(u64),
     Stopped(Option<String>),
     Failed { error: String, stopped: bool },
 }
@@ -53,6 +58,7 @@ pub struct Session {
     worker: Option<JoinHandle<()>>,
     inflight: usize,
     requested: Arc<AtomicBool>,
+    mix_revision: Option<u64>,
 }
 impl Session {
     pub fn new(library: Library, input_db: f32, output_db: f32) -> Result<Self> {
@@ -70,6 +76,7 @@ impl Session {
                 .name("toanwood-control".into())
                 .spawn(move || {
                     let mut player: Option<Player> = None;
+                    let mut active_config = None;
                     while let Ok(command) = requests.recv() {
                         match command {
                             Command::Start {
@@ -85,19 +92,26 @@ impl Session {
                                         library.graph(preset, scene)?,
                                         &library,
                                     )?;
-                                    if let Some(mut old) = player.take() {
-                                        old.stop()?;
-                                    }
                                     if !requested.load(Ordering::Relaxed) {
                                         return Ok(None);
                                     }
-                                    let next = Player::start_with_controls(
-                                        config.clone(),
-                                        graph,
-                                        Arc::clone(&controls),
-                                    )?;
-                                    let meters = Arc::clone(&next.meters);
-                                    player = Some(next);
+                                    let meters = if let Some(current) = &player
+                                        && active_config.as_ref() == Some(&config)
+                                    {
+                                        current.replace_graph(graph)?;
+                                        Arc::clone(&current.meters)
+                                    } else {
+                                        // Keep the old route available until the replacement opens.
+                                        let next = Player::start_with_controls(
+                                            config.clone(),
+                                            graph,
+                                            Arc::clone(&controls),
+                                        )?;
+                                        let meters = Arc::clone(&next.meters);
+                                        player = Some(next);
+                                        active_config = Some(config.clone());
+                                        meters
+                                    };
                                     Ok(Some(Active {
                                         preset,
                                         scene,
@@ -119,7 +133,28 @@ impl Session {
                                     break;
                                 }
                             }
+                            Command::ReverbMix { mix, revision } => {
+                                let result = player
+                                    .as_ref()
+                                    .ok_or_else(|| "Audio is no longer running".to_owned())
+                                    .and_then(|player| {
+                                        player
+                                            .set_reverb_mix(mix)
+                                            .map_err(|error| error.to_string())
+                                    });
+                                let event = match result {
+                                    Ok(()) => Event::ReverbMix(revision),
+                                    Err(error) => Event::Failed {
+                                        error,
+                                        stopped: player.is_none(),
+                                    },
+                                };
+                                if responses.send(event).is_err() {
+                                    break;
+                                }
+                            }
                             Command::Stop => {
+                                active_config = None;
                                 let error = player
                                     .take()
                                     .and_then(|mut p| p.stop().err())
@@ -146,7 +181,31 @@ impl Session {
             worker: Some(worker),
             inflight: 0,
             requested,
+            mix_revision: None,
         })
+    }
+    pub fn can_update_mix(
+        &self,
+        preset: usize,
+        scene: usize,
+        config: &Config,
+        revision: u64,
+    ) -> bool {
+        !self.stopping
+            && self.active.as_ref().is_some_and(|active| {
+                (active.preset, active.scene) == (preset, scene)
+                    && active.config == *config
+                    && if self.busy {
+                        self.mix_revision == Some(revision)
+                    } else {
+                        active.revision == revision
+                    }
+            })
+    }
+
+    pub fn set_reverb_mix(&mut self, mix: f32, revision: u64) {
+        self.mix_revision = Some(revision);
+        self.send(Command::ReverbMix { mix, revision });
     }
     pub fn start(&mut self, preset: usize, scene: usize, config: Config) {
         if self.busy {
@@ -227,9 +286,15 @@ impl Session {
             self.busy = self.inflight != 0;
             if !self.busy {
                 self.stopping = false;
+                self.mix_revision = None;
             }
             match event {
                 Event::Started(active) => self.active = Some(active),
+                Event::ReverbMix(revision) => {
+                    if let Some(active) = &mut self.active {
+                        active.revision = revision;
+                    }
+                }
                 Event::Stopped(error) => {
                     self.active = None;
                     if error.is_some() {
@@ -355,7 +420,9 @@ mod tests {
         }));
         assert!(!session.shutdown());
 
-        release.send(()).expect("shutdown waited for the blocked driver");
+        release
+            .send(())
+            .expect("shutdown waited for the blocked driver");
         assert!(session.controls.mute.load(Ordering::Relaxed));
     }
 }

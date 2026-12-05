@@ -139,26 +139,37 @@ impl Effect {
 pub struct IrEffect {
     convolvers: [Convolver; 2],
     mix: f32,
+    target_mix: f32,
     gain: f32,
 }
 impl IrEffect {
     fn new(n: &Node, library: &Library, cab: bool) -> Result<Self> {
         let resource = n.resources.first().ok_or("Missing impulse response")?;
         let ir = load_ir(library.resource(&resource.id)?, cab)?;
+        let mix = n.p("mix", if cab { 1.0 } else { 0.22 }).clamp(0.0, 1.0);
         Ok(Self {
             convolvers: [Convolver::new(&ir[0]), Convolver::new(&ir[1])],
-            mix: n.p("mix", if cab { 1.0 } else { 0.22 }).clamp(0.0, 1.0),
+            mix,
+            target_mix: mix,
             gain: db(n.p("gainDb", 0.0)),
         })
     }
 
+    pub(crate) fn set_mix(&mut self, mix: f32) {
+        self.target_mix = mix.clamp(0.0, 1.0);
+    }
+
     fn process(&mut self, buffer: &mut Buffer) {
+        let mixes: [f32; BLOCK] = std::array::from_fn(|_| {
+            self.mix += (self.target_mix - self.mix) * 0.005;
+            self.mix
+        });
         for ch in 0..2 {
             let input = std::array::from_fn(|i| buffer[i][ch]);
             let mut wet = [0.0; BLOCK];
             self.convolvers[ch].process(&input, &mut wet);
             for (i, frame) in buffer.iter_mut().enumerate() {
-                frame[ch] = input[i] * (1.0 - self.mix) + wet[i] * self.mix * self.gain;
+                frame[ch] = input[i] * (1.0 - mixes[i]) + wet[i] * mixes[i] * self.gain;
             }
         }
     }

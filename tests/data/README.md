@@ -14,4 +14,4 @@ IR tests generate their WAV impulses in memory.
   are reported separately. Exact initial counts are in `guitar-techs-baseline.json`.
 
 Both archives are vendored CC BY 4.0 test data with source hashes and adaptation
-details. Ordinary Bazel builds/tests need no network, Python or ffmpeg for them.
+details. Bazel reads the bundled archives during offline tests.

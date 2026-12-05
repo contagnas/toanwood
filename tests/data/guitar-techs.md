@@ -52,10 +52,10 @@ Archive SHA-256:
 
 ## Deterministic selection and adaptation
 
-`fetch_guitar_techs.py` verifies the original archives against the source's MD5s
-and records their SHA-256s. Its standard-library MIDI reader merges tracks,
-handles tempo changes and running status, and reconstructs active pitch-class
-spans. No ToanWood detector output is used to select or label recordings.
+The source archives were verified against the published MD5s before the fixture
+was cut. The fixture manifest records the source SHA-256s and selected
+MIDI intervals. Selection used merged tracks, tempo changes and running status
+to reconstruct active pitch-class spans.
 
 For each track and each distinct pitch-class set matching the track's named
 quality, take the **first** stable MIDI interval lasting at least 2.3 seconds.
@@ -158,16 +158,3 @@ Normal Bazel tests are hermetic and offline. A detailed report is available:
 bazel test //:engine_test --test_arg=electric_di_evaluation --test_arg=--ignored --test_arg=--nocapture --test_output=all --test_env=TOANWOOD_CHORD_EVAL_PLAYER=P1
 bazel test //:engine_test --test_arg=electric_di_evaluation --test_arg=--ignored --test_arg=--nocapture --test_output=all --test_env=TOANWOOD_CHORD_EVAL_PLAYER=P2
 ```
-
-Fixture maintenance only: download `P1_chords.zip` and `P2_chords.zip` from the
-pinned source record into a scratch directory. They must have MD5s
-`be9ef8bbdceb1912d565254e607a6d94` and
-`eb6f74dd19162237189281688ad7ad2e`, respectively. Then:
-
-```bash
-python3 tests/data/fetch_guitar_techs.py --self-test
-python3 tests/data/fetch_guitar_techs.py --source-dir /path/to/original-archives --ffmpeg /path/to/ffmpeg --output /tmp/guitar-techs.zip
-```
-
-The script refuses to overwrite an existing output. Python/ffmpeg are
-maintenance tools, not app, build, or ordinary-test dependencies.

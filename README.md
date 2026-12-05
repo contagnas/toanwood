@@ -2,9 +2,9 @@
 
 ToanWood is a guitar and bass effects processor for Neural Amp Modeler (NAM)
 captures and WAV impulse responses. Play at [toanwood.com](https://toanwood.com/)
-using your audio interface. In browser mode, a WebAssembly AudioWorklet
-processes audio on your device. Allow microphone access and use the input
-meters in **Audio setup** to find your guitar channel.
+using your audio interface. In browser mode, a WebAssembly worker processes
+audio on your device and an AudioWorklet handles input and playback. Allow
+microphone access and use the meters in **Audio setup** to find your guitar channel.
 
 ## ToanWood Local
 
@@ -54,7 +54,8 @@ storage.
 
 ## Run from source
 
-On Linux and macOS, the Nix flake builds and runs ToanWood Local with Bazel.
+On Linux and macOS, `nix run` builds ToanWood Local with Bazel at launch.
+The desktop installers are prebuilt.
 
 ```bash
 nix run github:contagnas/toanwood -- serve
@@ -68,12 +69,14 @@ To build and preview the web UI from a checkout, run these commands and open
 
 ```bash
 nix develop
-bazel build //web:dist
-python3 web/serve.py
+bazel run //web:preview
 ```
 
-The React UI lives in `web/`. Bazel builds both the native and WebAssembly
-audio engines from the shared Rust code in `src/`.
+The TypeScript and React UI lives in `web/`. Bazel builds both audio engines
+from the shared Rust code in `src/`.
+
+Web builds run strict TypeScript checks and ESLint. Run the checks directly with
+`bazel build //web:typecheck //web:lint`.
 
 ## Command line
 

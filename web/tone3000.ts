@@ -1,21 +1,36 @@
+import { z } from "zod/mini";
+import {
+  apiErrorSchema, catalogPage, modelSchema, oauthCallbackSchema, parseStored, queryParams, toneSchema, userSchema,
+  type Architecture, type BrowserCapture, type CatalogSelection, type CatalogService,
+  type Feed, type Model, type Query, type Slot, type Tone,
+} from "./types.ts";
+
 const HOME = "https://www.tone3000.com";
 const API = `${HOME}/api/v1`;
 const CLIENT_ID = "t3k_pub_dKgKYuVHFT_jXyTgeFjuz5gQbvfpH1Ha";
 const CALLBACK = new URL("./tone3000-callback.html", import.meta.url).href;
 const LOGIN_KEY = "toanwood.tone3000";
-export const SLOTS = [
-  { label: "Pedal", gears: ["pedal"], format: "nam" },
-  { label: "Amp", gears: ["amp", "amp-cab"], format: "nam" },
-  { label: "Cabinet", gears: ["cab"], format: "ir" },
-  { label: "Reverb", gears: ["space"], format: "ir" },
-];
-export const GEAR_LABELS = { pedal: "Pedal", amp: "Amp head", "amp-cab": "Amp + cab", "full-rig": "Amp + cab", cab: "Cabinet", space: "Reverb" };
+const pedal = { slot: 0, label: "Pedal", gears: ["pedal"], format: "nam" } as const;
+const amp = { slot: 1, label: "Amp", gears: ["amp", "amp-cab"], format: "nam" } as const;
+const cabinet = { slot: 2, label: "Cabinet", gears: ["cab"], format: "ir" } as const;
+const reverb = { slot: 3, label: "Reverb", gears: ["space"], format: "ir" } as const;
+export const SLOTS = [pedal, amp, cabinet, reverb] as const;
+export const GEAR_LABELS: ReadonlyMap<string, string> = new Map([
+  ["pedal", "Pedal"], ["amp", "Amp head"], ["amp-cab", "Amp + cab"], ["full-rig", "Amp + cab"],
+  ["cab", "Cabinet"], ["space", "Reverb"],
+]);
 const LIMIT = 32 * 1024 * 1024;
-let memoryLogin;
+const tokenResponseSchema = z.object({
+  access_token: z.string().check(z.minLength(1)), refresh_token: z.string().check(z.minLength(1)), expires_in: z.number(),
+});
+const loginSchema = z.extend(tokenResponseSchema, { expiresAt: z.number() });
+type Login = z.infer<typeof loginSchema>;
+let memoryLogin: Login | null = null;
 let storageAvailable = true;
-let refreshing;
+let refreshing: Promise<string> | undefined;
 
-export function httpsUrl(value) {
+export function httpsUrl(value: string | null | undefined) {
+  if (!value) return "";
   try {
     const url = new URL(value);
     if (url.protocol === "https:" && !url.username && !url.password) return url.href;
@@ -23,12 +38,12 @@ export function httpsUrl(value) {
   return "";
 }
 
-function toneUrl(value) {
+function toneUrl(value: string | null | undefined) {
   const url = httpsUrl(value);
   return url && ["tone3000.com", "www.tone3000.com"].includes(new URL(url).hostname) ? url : "";
 }
 
-function sourceUrl(value) {
+function sourceUrl(value: string | null | undefined) {
   const address = toneUrl(value);
   if (!address) return "";
   const url = new URL(address);
@@ -38,7 +53,7 @@ function sourceUrl(value) {
 function login() {
   if (storageAvailable) {
     try {
-      return JSON.parse(localStorage.getItem(LOGIN_KEY));
+      return parseStored(LOGIN_KEY, loginSchema);
     } catch {
       storageAvailable = false;
     }
@@ -46,7 +61,7 @@ function login() {
   return memoryLogin;
 }
 
-function remember(tokens) {
+function remember(tokens: Login | null) {
   memoryLogin = tokens;
   try {
     if (tokens) localStorage.setItem(LOGIN_KEY, JSON.stringify(tokens));
@@ -62,22 +77,24 @@ class SignInRequired extends Error {
   }
 }
 
-async function exchange(fields) {
+async function exchange(fields: Record<string, string>) {
   const response = await fetch(`${API}/oauth/token`, {
     method: "POST",
     body: new URLSearchParams({ client_id: CLIENT_ID, ...fields }),
     signal: AbortSignal.timeout(20000),
   });
-  const tokens = await response.json();
+  const value: unknown = await response.json();
   if (!response.ok) {
-    if (tokens.error === "invalid_grant") throw new SignInRequired();
+    const error = apiErrorSchema.safeParse(value);
+    if (error.success && error.data.error === "invalid_grant") throw new SignInRequired();
     throw new Error(`TONE3000 could not finish sign-in (HTTP ${response.status}).`);
   }
-  if (!tokens.access_token || !tokens.refresh_token) throw new Error("TONE3000 did not return a complete session.");
-  return { ...tokens, expiresAt: Date.now() + tokens.expires_in * 1000 };
+  const tokens = tokenResponseSchema.safeParse(value);
+  if (!tokens.success) throw new Error("TONE3000 did not return a complete session.");
+  return { ...tokens.data, expiresAt: Date.now() + tokens.data.expires_in * 1000 };
 }
 
-async function accessToken(rejected) {
+async function accessToken(rejected?: string) {
   const tokens = login();
   if (!tokens) throw new SignInRequired();
   if (tokens.access_token !== rejected && tokens.expiresAt > Date.now() + 30000) return tokens.access_token;
@@ -95,14 +112,18 @@ async function accessToken(rejected) {
         throw error;
       }
     };
-    refreshing = (navigator.locks ? navigator.locks.request(LOGIN_KEY, refresh) : refresh())
+    refreshing = (async () => navigator.locks ? await navigator.locks.request(LOGIN_KEY, refresh) : await refresh())()
       .finally(() => { refreshing = undefined; });
   }
   return refreshing;
 }
 
-async function authorized(url) {
-  const send = token => fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30000) });
+async function authorized(url: string | URL, signal?: AbortSignal) {
+  const deadline = AbortSignal.timeout(30000);
+  const send = (token: string) => fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+  });
   const token = await accessToken();
   let response = await send(token);
   if (response.status === 401) response = await send(await accessToken(token));
@@ -112,17 +133,18 @@ async function authorized(url) {
   return response;
 }
 
-async function api(path, params = {}) {
+async function api<T>(schema: z.ZodMiniType<T>, path: string, params: Query = {}): Promise<T> {
   const url = new URL(API + path);
-  url.search = new URLSearchParams(params);
-  return (await authorized(url)).json();
+  url.search = queryParams(params).toString();
+  const value: unknown = await (await authorized(url)).json();
+  return schema.parse(value);
 }
 
-function base64url(bytes) {
+function base64url(bytes: Uint8Array) {
   return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-async function authorize(signal, selection) {
+async function authorize(signal: AbortSignal, selection?: CatalogSelection) {
   if (!crypto.subtle) throw new Error("TONE3000 sign-in requires HTTPS or localhost.");
   const popup = window.open("", "_blank", "popup,width=960,height=760");
   if (!popup) throw new Error("Allow pop-ups for ToanWood to open TONE3000.");
@@ -133,10 +155,10 @@ async function authorize(signal, selection) {
     const challenge = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
     signal.throwIfAborted();
     const url = new URL(`${API}/oauth/authorize`);
-    url.search = new URLSearchParams({
+    url.search = queryParams({
       client_id: CLIENT_ID, redirect_uri: CALLBACK, response_type: "code", state,
       code_challenge: challenge, code_challenge_method: "S256", menubar: "true",
-    });
+    }).toString();
     if (selection) {
       const { gears, format } = SLOTS[selection.slot];
       url.searchParams.set("prompt", "select_tone");
@@ -145,18 +167,21 @@ async function authorize(signal, selection) {
       url.searchParams.set("preview", "true");
       if (format === "nam") url.searchParams.set("architecture", selection.architecture);
     }
-    const callback = await new Promise((resolve, reject) => {
+    const callback = await new Promise<z.infer<typeof oauthCallbackSchema>>((resolve, reject) => {
       const timeout = setTimeout(() => finish(new Error("TONE3000 sign-in timed out.")), 300000);
-      const cancel = () => finish(signal.reason);
-      function finish(error, data) {
+      const cancel = () => finish(new Error("TONE3000 sign-in was canceled."));
+      function finish(result: Error | z.infer<typeof oauthCallbackSchema>) {
         clearTimeout(timeout);
         signal.removeEventListener("abort", cancel);
         channel.onmessage = null;
-        if (error) reject(error);
-        else resolve(data);
+        if (result instanceof Error) reject(result);
+        else resolve(result);
       }
       signal.addEventListener("abort", cancel, { once: true });
-      channel.onmessage = ({ data }) => { if (data?.state === state) finish(null, data); };
+      channel.onmessage = ({ data }: MessageEvent<unknown>) => {
+        const result = oauthCallbackSchema.safeParse(data);
+        if (result.success && result.data.state === state) finish(result.data);
+      };
       popup.location.replace(url.href);
     });
     if (callback.code) {
@@ -166,41 +191,42 @@ async function authorize(signal, selection) {
     }
     if (callback.canceled) return null;
     if (callback.error || !callback.code) throw new Error("TONE3000 sign-in did not finish.");
-    return /^\d+$/.test(callback.toneId) ? callback.toneId : null;
+    return callback.toneId && /^\d+$/.test(callback.toneId) ? callback.toneId : null;
   } finally {
     channel.close();
     popup.close();
   }
 }
 
-function fits(tone, slot) {
+function fits(tone: Tone, slot: Slot) {
   const { gears, format } = SLOTS[slot];
-  return tone.format === format && gears.includes(tone.gear === "full-rig" ? "amp-cab" : tone.gear);
+  return tone.format === format && gears.some(gear => gear === (tone.gear === "full-rig" ? "amp-cab" : tone.gear));
 }
 
-async function feed(slot, name, page) {
+async function feed(slot: Slot, name: Feed, page: number) {
   const { gears } = SLOTS[slot];
   const all = name === "trending" || name !== "latest" && gears.length === 1
-    ? await Promise.all(gears.map(gear => api(`/tones/${name}`, name === "trending" ? { gear } : { gear, page, page_size: 100 })))
-    : [await api(`/tones/${name}`, name === "latest" ? {} : { page, page_size: 100 })];
+    ? await Promise.all(gears.map(gear => api(catalogPage(toneSchema), `/tones/${name}`, name === "trending" ? { gear } : { gear, page, page_size: 100 })))
+    : [await api(catalogPage(toneSchema), `/tones/${name}`, name === "latest" ? {} : { page, page_size: 100 })];
   return {
     data: all.flatMap(result => result.data).filter(tone => fits(tone, slot)),
-    more: all.some(result => page < result.total_pages),
+    more: all.some(result => page < (result.total_pages ?? 1)),
   };
 }
 
-function models(tone, architecture, page = 1, pageSize = 300) {
-  const params = { tone_id: tone.id, page, page_size: pageSize };
+function models(tone: Tone, architecture: Architecture, page = 1, pageSize = 300) {
+  const params: Query = { tone_id: tone.id, page, page_size: pageSize };
   if (tone.format === "nam") params.architecture = architecture;
-  return api("/models", params);
+  return api(catalogPage(modelSchema), "/models", params);
 }
 
-async function download(tone, model) {
+async function download(tone: Tone, model: Model, signal: AbortSignal): Promise<BrowserCapture> {
   const url = toneUrl(model.model_url);
   if (!url) throw new Error("TONE3000 returned an invalid download address.");
-  const response = await authorized(url);
+  const response = await authorized(url, signal);
+  if (!response.body) throw new Error("TONE3000 returned an empty download.");
   const reader = response.body.getReader();
-  const chunks = [];
+  const chunks: BlobPart[] = [];
   let size = 0;
   try {
     while (true) {
@@ -225,11 +251,11 @@ async function download(tone, model) {
   };
 }
 
-export const browserCatalog = {
-  session: async () => ({ user: login() ? await api("/user") : null }),
+export const browserCatalog: CatalogService & { download: typeof download } = {
+  session: async () => ({ user: login() ? await api(userSchema, "/user") : null }),
   authorize,
   feed,
-  tone: id => api(`/tones/${id}`),
+  tone: id => api(toneSchema, `/tones/${id}`),
   models,
   download,
   signout: async () => remember(null),

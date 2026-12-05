@@ -15,11 +15,14 @@
       ];
       bazelFor = pkgs:
         let
-          # Bazel's test harness needs a shell and coreutils. Keep these pinned
-          # by Nix rather than depending on the host distribution's /bin.
+          # Bazel's test harness and Node launchers use these pinned utilities.
+          # Compiler and SDK discovery still has no host programs on PATH.
+          toolPath = pkgs.lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.gnugrep pkgs.gnused pkgs.findutils ];
           bazelrc = pkgs.writeText "toanwood-nix.bazelrc" ''
             build --shell_executable=${pkgs.bash}/bin/bash
-            test --test_env=PATH=${nixpkgs.lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.gnugrep pkgs.gnused pkgs.findutils ]}
+            build --action_env=PATH=${toolPath}
+            build --host_action_env=PATH=${toolPath}
+            test --test_env=PATH=${toolPath}
             ${nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "test --test_env=LD_LIBRARY_PATH=${nixpkgs.lib.makeLibraryPath (runtimeLibrariesFor pkgs)}"}
             ${nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "test --test_env=PIPEWIRE_LATENCY"}
           '';
@@ -38,7 +41,7 @@
           runtimeLibraries = runtimeLibrariesFor pkgs;
           bazel = bazelFor pkgs;
           developmentShell = appleSdk: pkgs.mkShell ({
-            packages = [ bazel pkgs.python3 ];
+            packages = [ bazel ];
             shellHook = ''
               ${nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                 # A per-client latency request, not a forced/global quantum.
@@ -94,6 +97,7 @@
               ${nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
                 export TOANWOOD_APPLE_SDK=${pkgs.apple-sdk_15.sdkroot}
               ''}
+              export TOANWOOD_WORKING_DIRECTORY="$PWD"
               cd ${nixpkgs.lib.escapeShellArg self.outPath}
               exec bazel run --symlink_prefix=/ --lockfile_mode=error ${linker} //:toanwood -- "$@"
             '';
@@ -102,6 +106,7 @@
             name = "build-toanwood";
             runtimeInputs = [ pkgs.nix ];
             text = ''
+              cd ${nixpkgs.lib.escapeShellArg self.outPath}
               exec nix develop --command bazel build //:toanwood "$@"
             '';
           };

@@ -1,28 +1,121 @@
+load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_test")
+load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("@npm//:defs.bzl", "npm_link_all_packages")
-load(":bundle.bzl", "react_bundle")
+load("@npm//web:eslint/package_json.bzl", eslint = "bin")
+load(":bundle.bzl", "ts_bundle")
 load(":wasm.bzl", "browser_wasm", "shared_dist")
 
 exports_files(["dsp.rs"], visibility = ["//:__pkg__"])
 
 npm_link_all_packages(name = "node_modules")
 
-react_bundle(
-    name = "app",
-    srcs = [
-        "browser.js",
-        "catalog.jsx",
-        "inputs.js",
-        "local-server.js",
-        "storage.js",
-        "store.js",
-        "tone3000.js",
+TS_SOURCES = glob(["*.ts", "*.tsx"])
+TS_DEPS = [
+    ":node_modules/@types/node",
+    ":node_modules/@types/react",
+    ":node_modules/@types/react-dom",
+    ":node_modules/react",
+    ":node_modules/react-dom",
+    ":node_modules/zod",
+]
+
+ts_project(
+    name = "types",
+    srcs = TS_SOURCES + ["package.json"],
+    deps = TS_DEPS,
+    no_emit = True,
+    supports_workers = 0,
+    tsconfig = "tsconfig.json",
+)
+
+filegroup(
+    name = "typecheck",
+    srcs = [":types"],
+    output_group = "typecheck",
+)
+
+eslint.eslint(
+    name = "lint",
+    srcs = TS_SOURCES + TS_DEPS + [
+        "eslint.config.mts",
+        "package.json",
+        "tsconfig.json",
+        ":node_modules/jiti",
+        ":node_modules/typescript",
+        ":node_modules/typescript-eslint",
     ],
-    entry_point = "main.jsx",
+    args = ["--max-warnings=0", "*.ts", "*.tsx"],
+    chdir = "web",
+    stdout = "lint.log",
+    use_default_shell_env = True,
+)
+
+CHECKS = [":typecheck", ":lint"]
+
+ts_bundle(
+    name = "app",
+    srcs = TS_SOURCES,
+    entry_point = "main.tsx",
+    checks = CHECKS,
     deps = [
         ":node_modules/react",
         ":node_modules/react-dom",
+        ":node_modules/zod",
     ],
+)
+
+ts_bundle(
+    name = "worklet",
+    srcs = ["worklet-types.ts"],
+    entry_point = "worklet.ts",
+    checks = CHECKS,
+)
+
+ts_bundle(
+    name = "dsp-worker",
+    srcs = ["worklet-types.ts"],
+    entry_point = "dsp-worker.ts",
+    checks = CHECKS,
+)
+
+ts_bundle(
+    name = "pair",
+    entry_point = "pair.ts",
+    checks = CHECKS,
+)
+
+ts_bundle(
+    name = "tone3000-callback",
+    entry_point = "tone3000-callback.ts",
+    checks = CHECKS,
+)
+
+ts_bundle(
+    name = "oauth-complete",
+    entry_point = "oauth-complete.ts",
+    checks = CHECKS,
+)
+
+ts_bundle(
+    name = "downloads",
+    entry_point = "downloads.ts",
+    checks = CHECKS,
+    visibility = ["//:__pkg__"],
+)
+
+ts_bundle(
+    name = "preview_server",
+    entry_point = "preview.ts",
+    checks = CHECKS,
+    platform = "node",
+)
+
+js_binary(
+    name = "preview",
+    entry_point = ":preview_server",
+    data = [":dist"],
+    fixed_args = ["--root", "$(rootpath :dist)"],
 )
 
 browser_wasm(
@@ -36,9 +129,13 @@ copy_to_directory(
         "index.html",
         "style.css",
         "tone3000-callback.html",
-        "worklet.js",
         ":app",
+        ":dsp-worker",
+        ":oauth-complete",
+        ":pair",
+        ":tone3000-callback",
         ":wasm",
+        ":worklet",
         "//:LICENSE",
         "//:THIRD_PARTY_NOTICES.md",
         "//:assets/tone3000-logo.png",
@@ -51,4 +148,19 @@ shared_dist(
     name = "shared_dist",
     dist = ":dist",
     visibility = ["//:__pkg__"],
+)
+
+ts_bundle(
+    name = "engine_test_bundle",
+    srcs = TS_SOURCES,
+    entry_point = "engine.test.ts",
+    checks = CHECKS,
+    deps = [":node_modules/zod"],
+    platform = "node",
+)
+
+js_test(
+    name = "engine_test",
+    entry_point = ":engine_test_bundle",
+    size = "small",
 )

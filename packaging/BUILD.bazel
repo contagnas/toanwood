@@ -2,7 +2,7 @@ load("//bazel/rules:rust.bzl", "binary")
 load(":macos.bzl", "macos_launcher")
 
 exports_files(
-    ["Info.plist", "downloads.html", "downloads.js", "install.sh"],
+    ["Info.plist", "downloads.html", "install.sh"],
     visibility = ["//:__pkg__"],
 )
 

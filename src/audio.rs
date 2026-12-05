@@ -451,6 +451,8 @@ impl Capture {
 /// Runs on an ordinary worker, never on a device/server processing thread.
 struct Processor {
     graph: Graph,
+    last_output: [f32; 2],
+    transition: Option<[f32; 2]>,
     queue: HeapCons<f32>,
     output: HeapProd<[f32; 2]>,
     controls: Arc<Controls>,
@@ -499,6 +501,15 @@ impl Processor {
         }
         let mut processed = [[0.0; 2]; BLOCK];
         self.graph.process_mono(&raw, &mut processed);
+        if let Some(previous) = self.transition.take() {
+            for (i, frame) in processed.iter_mut().enumerate() {
+                let blend = (i + 1) as f32 / BLOCK as f32;
+                for ch in 0..2 {
+                    frame[ch] = previous[ch] + (frame[ch] - previous[ch]) * blend;
+                }
+            }
+        }
+        self.last_output = processed[BLOCK - 1];
         if !self.meters.stopped.load(Ordering::Relaxed)
             && !self.meters.capture_overflow.load(Ordering::Acquire)
         {
@@ -632,13 +643,20 @@ impl Playback {
     }
 }
 
+enum GraphUpdate {
+    Replace(Graph, mpsc::SyncSender<Graph>),
+    ReverbMix(f32, mpsc::SyncSender<()>),
+}
+
 struct DspWorker {
     meters: Arc<Meters>,
     thread: Option<JoinHandle<()>>,
+    updates: mpsc::Sender<GraphUpdate>,
 }
 impl DspWorker {
     fn start(mut processor: Processor) -> Result<Self> {
         let meters = Arc::clone(&processor.meters);
+        let (updates, pending) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("toanwood-dsp".into())
             .spawn(move || {
@@ -651,6 +669,21 @@ impl DspWorker {
                 }
                 let _guard = StopOnDrop(Arc::clone(&processor.meters));
                 while !processor.meters.stopped.load(Ordering::Relaxed) {
+                    for update in pending.try_iter() {
+                        match update {
+                            GraphUpdate::Replace(graph, retired) => {
+                                if processor.transition.is_none() {
+                                    processor.transition = Some(processor.last_output);
+                                }
+                                let old = std::mem::replace(&mut processor.graph, graph);
+                                let _ = retired.send(old);
+                            }
+                            GraphUpdate::ReverbMix(mix, applied) => {
+                                processor.graph.set_reverb_mix(mix);
+                                let _ = applied.send(());
+                            }
+                        }
+                    }
                     // unpark's token survives a notification just before park,
                     // so checking the queues and then parking cannot lose a wake.
                     if !processor.step() {
@@ -661,7 +694,16 @@ impl DspWorker {
         Ok(Self {
             meters,
             thread: Some(thread),
+            updates,
         })
+    }
+    fn update(&self, update: GraphUpdate) -> Result<()> {
+        let thread = self.thread.as_ref().ok_or("Audio DSP worker stopped")?;
+        self.updates
+            .send(update)
+            .map_err(|_| "Audio DSP worker stopped")?;
+        thread.thread().unpark();
+        Ok(())
     }
     fn stop(&mut self) -> Result<()> {
         self.meters.stopped.store(true, Ordering::Relaxed);
@@ -806,6 +848,8 @@ impl Player {
         };
         let processor = Processor {
             graph,
+            last_output: [0.0; 2],
+            transition: None,
             queue: consumer,
             output: processed,
             controls: Arc::clone(&controls),
@@ -864,6 +908,25 @@ impl Player {
             controls,
             meters,
         })
+    }
+    pub fn replace_graph(&self, graph: Graph) -> Result<()> {
+        let (retired, old) = mpsc::sync_channel(1);
+        self.worker
+            .as_ref()
+            .ok_or("Audio DSP worker stopped")?
+            .update(GraphUpdate::Replace(graph, retired))?;
+        // Retire the old graph on the control thread.
+        drop(old.recv().map_err(|_| "Audio DSP worker stopped")?);
+        Ok(())
+    }
+
+    pub fn set_reverb_mix(&self, mix: f32) -> Result<()> {
+        let (applied, ack) = mpsc::sync_channel(1);
+        self.worker
+            .as_ref()
+            .ok_or("Audio DSP worker stopped")?
+            .update(GraphUpdate::ReverbMix(mix, applied))?;
+        ack.recv().map_err(|_| "Audio DSP worker stopped".into())
     }
     pub fn stop(&mut self) -> Result<()> {
         self.meters.stopped.store(true, Ordering::Relaxed);
@@ -933,6 +996,8 @@ mod tests {
             },
             Processor {
                 graph,
+                last_output: [0.0; 2],
+                transition: None,
                 queue: consumer,
                 output: processed,
                 controls: Arc::clone(&controls),

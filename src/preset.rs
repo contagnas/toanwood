@@ -253,7 +253,7 @@ impl IrKind {
             Self::Reverb => "Reverb IR",
         }
     }
-    fn node_id(self) -> &'static str {
+    pub(crate) fn node_id(self) -> &'static str {
         match self {
             Self::Cabinet => "__toanwood_cabinet_ir__",
             Self::Reverb => "__toanwood_reverb_ir__",
@@ -1030,6 +1030,98 @@ fn read_entry(archive: &mut zip::ZipArchive<impl Read + Seek>, name: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_mixer_only_sums_edges() {
+        let mut mixer = Node::new(
+            "mix",
+            "mixer",
+            "Mixer",
+            &[
+                ("mute_0", 1.0),
+                ("pan_0", -1.0),
+                ("level_0", 12.0),
+                ("delay_0", 50.0),
+            ],
+        );
+        mixer.enabled = false;
+        let mut signal = SignalGraph::chain([mixer]);
+        signal.edges[0].gain = 0.5;
+        let library = Library::factory().unwrap();
+        let mut graph = crate::graph::Graph::new(&signal, &library).unwrap();
+        let input = [[0.4, 0.6]; crate::BLOCK];
+        let mut output = [[0.0; 2]; crate::BLOCK];
+        graph.process(&input, &mut output);
+        assert_eq!(output, [[0.2, 0.3]; crate::BLOCK]);
+    }
+
+    #[test]
+    fn live_reverb_mix_keeps_the_impulse_history() {
+        let mut library = Library::factory().unwrap();
+        let preset = library.find("Dry").unwrap();
+        let mut taps = [[0.0; 2]; 2 * crate::BLOCK + 1];
+        taps[2 * crate::BLOCK] = [1.0; 2];
+        let bytes = impulse(48000, &taps);
+        library
+            .set_ir(
+                preset,
+                0,
+                IrImport::read("Tail", IrKind::Reverb, bytes.as_slice()).unwrap(),
+            )
+            .unwrap();
+        let mut graph =
+            crate::graph::Graph::new(library.graph(preset, 0).unwrap(), &library).unwrap();
+        let mut input = [0.0; crate::BLOCK];
+        let mut output = [[0.0; 2]; crate::BLOCK];
+        input[0] = 1.0;
+        graph.process_mono(&input, &mut output);
+        graph.set_reverb_mix(0.8);
+        input.fill(0.0);
+        graph.process_mono(&input, &mut output);
+        graph.process_mono(&input, &mut output);
+        assert!(output[0][0] > 0.45);
+    }
+
+    #[test]
+    fn archive_and_standalone_nam_use_the_same_budget() {
+        let bytes = br#"{"version":"0.5.4","architecture":"WaveNet","config":{"layers":[
+          {"input_size":1,"condition_size":1,"channels":2,"head_size":1,"kernel_size":3,
+          "dilations":[100000],"activation":"Tanh","gated":false,"head_bias":true}
+        ],"head_scale":1.0},"weights":[1.0]}"#;
+        let expected = NamImport::read("Over budget", String::new(), bytes.as_slice())
+            .err()
+            .unwrap();
+        assert_eq!(expected.to_string(), "Unsupported NAM convolution history");
+        let manifest = serde_json::json!({
+            "presets": [{"id":"one","name":"One","graph": {
+                "nodes": [
+                    {"id":"__input__","type":"input","label":"Input"},
+                    {"id":"test","type":"nam","label":"Test","resources":[{"resourceId":"model"}]},
+                    {"id":"__output__","type":"output","label":"Output"}
+                ],
+                "edges": [{"from":"__input__","to":"test"},{"from":"test","to":"__output__"}]
+            }}],
+            "resources": [{"id":"model","fileName":"test.nam"}]
+        });
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file("presets.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        serde_json::to_writer(&mut writer, &manifest).unwrap();
+        writer
+            .start_file(
+                "resources/test.nam",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.write_all(bytes).unwrap();
+        let mut archive = zip::ZipArchive::new(writer.finish().unwrap()).unwrap();
+        let library = Library::read_archive(&mut archive, false).unwrap();
+        let error = crate::graph::Graph::new(library.graph(0, 0).unwrap(), &library)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), expected.to_string());
+    }
 
     #[test]
     fn imported_nam_runs_through_the_preset_graph() {

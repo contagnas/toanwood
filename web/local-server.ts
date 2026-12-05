@@ -1,0 +1,378 @@
+import { z } from "zod/mini";
+import {
+  analysisSchema, ampKindSchema, apiErrorSchema, catalogPage, configSchema, defaultConfig, errorMessage,
+  levelsSchema, metersSchema, modelSchema, pairingMessageSchema, parseStored, queryParams, rigNameSchema,
+  tokenSchema, toneSchema, userSchema,
+  type CatalogSelection, type CatalogService, type Control, type Engine, type EngineState, type Query,
+  type Levels, type Slot, type Target,
+} from "./types.ts";
+import { createStore } from "./store.ts";
+
+const LOOPBACK = "http://127.0.0.1:44100";
+const TOKEN_KEY = "toanwood.local-audio";
+const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+  if (signal?.aborted) return reject(signal.reason);
+  const timer = setTimeout(() => {
+    signal?.removeEventListener("abort", cancel);
+    resolve();
+  }, ms);
+  function cancel() { clearTimeout(timer); reject(signal?.reason); }
+  signal?.addEventListener("abort", cancel, { once: true });
+});
+
+const savedTokens = z.record(z.string(), tokenSchema);
+function storedToken(origin: string) {
+  try { return parseStored(TOKEN_KEY, savedTokens)?.[origin]; } catch { return undefined; }
+}
+
+function rememberToken(origin: string, token: string) {
+  try {
+    const tokens = parseStored(TOKEN_KEY, savedTokens) ?? {};
+    tokens[origin] = token;
+    localStorage.setItem(TOKEN_KEY, JSON.stringify(tokens));
+  } catch {}
+}
+
+interface RequestOptions {
+  token?: string;
+  data?: Control | CatalogSelection | (Target & { slot: Slot; tone: number; model: number }) | Record<string, never>;
+  file?: File;
+  method?: "GET" | "POST";
+  signal?: AbortSignal;
+  timeout?: number;
+  bootstrap?: boolean;
+}
+
+async function request<T>(schema: z.ZodMiniType<T>, origin: string, path: string, options: RequestOptions = {}): Promise<T> {
+  const { token, data, file, method = data || file ? "POST" : "GET", signal, timeout = 5000, bootstrap } = options;
+  const headers: Record<string, string> = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (data) headers["Content-Type"] = "application/json";
+  if (file) headers["Content-Type"] = "application/octet-stream";
+  if (bootstrap) headers["X-ToanWood-Client"] = "1";
+  const deadline = AbortSignal.timeout(timeout);
+  const result = await fetch(`${origin}/api/v1${path}`, {
+    method, headers, body: file ?? (data ? JSON.stringify(data) : null),
+    cache: "no-store", credentials: "omit", mode: "cors", targetAddressSpace: "loopback",
+    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+  });
+  const value: unknown = await result.json();
+  if (!result.ok) {
+    const details = apiErrorSchema.safeParse(value);
+    throw new Error(details.success ? details.data.error : `Local server returned HTTP ${result.status}.`);
+  }
+  return schema.parse(value);
+}
+
+async function discover(origin: string, timeout: number) {
+  try {
+    const { app, version } = await request(z.object({ app: z.string(), version: z.number() }), origin, "/hello", { timeout });
+    return app === "toanwood" && version === 1;
+  } catch { return false; }
+}
+
+export type LocalConnection = { origin: string; token?: string };
+export type PairedConnection = { origin: string; token: string };
+
+export async function findLocalServer(interactive = false, timeout = interactive ? 30000 : 1500): Promise<LocalConnection | null> {
+  const localPage = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+  if (!interactive && !localPage && !storedToken(LOOPBACK)) {
+    // Avoid prompting again on every reload before the user opts into local audio.
+    try {
+      const permission = await navigator.permissions.query({ name: "loopback-network" });
+      if (permission.state !== "granted") return null;
+    } catch { return null; }
+  }
+  for (const origin of new Set(localPage ? [location.origin, LOOPBACK] : [LOOPBACK])) {
+    if (!await discover(origin, timeout)) continue;
+    if (origin === location.origin) {
+      const { token } = await request(z.object({ token: tokenSchema }), origin, "/bootstrap", { bootstrap: true });
+      return { origin, token };
+    }
+    const token = storedToken(origin);
+    if (token) {
+      try {
+        await request(nativeStateSchema, origin, "/state", { token });
+        return { origin, token };
+      } catch { /* Restore control through pairing. */ }
+    }
+    return { origin };
+  }
+  return null;
+}
+
+export class LocalAudioUnavailable extends Error {}
+
+export async function waitForLocalServer() {
+  const deadline = performance.now() + 18000;
+  do {
+    const connection = await findLocalServer(true, Math.min(6000, Math.max(1, deadline - performance.now())));
+    if (connection) return connection;
+    await sleep(400);
+  } while (performance.now() < deadline);
+  throw new LocalAudioUnavailable("Couldn’t start ToanWood Local. If it’s already downloaded, open it once to set up browser launch.");
+}
+
+export async function connectFromPopup() {
+  // Reserve a popup while the click still has transient activation.
+  const popup = window.open("", "_blank", "popup,width=520,height=400");
+  if (!popup) throw new Error("Allow pop-ups to pair with local ToanWood.");
+  try {
+    const found = await findLocalServer(true);
+    if (!found) throw new LocalAudioUnavailable("Couldn’t reach ToanWood Local. Start it or allow localhost access in your browser.");
+    if (found.token) return { origin: found.origin, token: found.token };
+    const origin = found.origin;
+    const state = crypto.randomUUID();
+    const url = new URL("/pair", found.origin);
+    url.search = queryParams({ origin: location.origin, state }).toString();
+    const token = await new Promise<string>((resolve, reject) => {
+      const timeout = setTimeout(() => finish(new Error("Local audio pairing timed out.")), 120000);
+      const watcher = setInterval(() => {
+        if (popup.closed) finish(new Error("Local audio pairing was closed."));
+      }, 500);
+      function finish(result: Error | string) {
+        clearTimeout(timeout);
+        clearInterval(watcher);
+        window.removeEventListener("message", receive);
+        if (result instanceof Error) reject(result);
+        else resolve(result);
+      }
+      function receive(event: MessageEvent<unknown>) {
+        if (event.source !== popup || event.origin !== origin) return;
+        const message = pairingMessageSchema.safeParse(event.data);
+        if (message.success && message.data.state === state) finish(message.data.token);
+      }
+      window.addEventListener("message", receive);
+      popup.location.replace(url.href);
+    });
+    rememberToken(found.origin, token);
+    return { origin: found.origin, token };
+  } finally {
+    popup.close();
+  }
+}
+
+const params = (fields: Query) => `?${queryParams(fields)}`;
+const deviceSchema = z.object({
+  id: z.string(), name: z.string(), direction: z.optional(z.string()), input_channels: z.optional(z.array(z.number())),
+});
+const nativeSourceSchema = z.object({
+  tone_id: z.number(), title: z.string(), creator: z.string(), tone_url: z.nullish(z.string()),
+});
+const scanSchema = z.object({
+  running: z.boolean(), status: z.nullable(z.string()),
+  reports: z.array(z.object({
+    device: deviceSchema, channels: z.number(), error: z.nullable(z.string()),
+    levels: z.array(z.object({ peak: z.number() })),
+  })),
+});
+const nativeStateSchema = z.extend(levelsSchema, {
+  config: configSchema, backend: z.nullable(z.string()), requested: z.boolean(), busy: z.boolean(), playing: z.boolean(),
+  error: z.nullable(z.string()), storage_error: z.nullable(z.string()), preset: z.number(), scene: z.number(),
+  rigs: z.array(rigNameSchema), captures: z.array(z.nullable(z.object({ name: z.string(), source: z.nullable(nativeSourceSchema) }))),
+  standard_chain: z.boolean(), amp_kind: z.nullable(ampKindSchema), stock_amp: z.nullable(z.string()),
+  stock_room: z.boolean(), reverb_mix: z.nullable(z.number()), meters: z.nullable(metersSchema), active_config: z.nullable(configSchema),
+  analysis: analysisSchema, scan: scanSchema,
+});
+type NativeState = z.infer<typeof nativeStateSchema>;
+type Device = z.infer<typeof deviceSchema>;
+const nativeSessionSchema = z.object({
+  user: z.nullish(userSchema), busy: z.optional(z.boolean()), error: z.nullish(z.string()), tone_id: z.nullish(z.number()),
+});
+function normalizeSource(source: z.infer<typeof nativeSourceSchema> | null) {
+  return source && { title: source.title, creator: source.creator, toneId: source.tone_id, url: source.tone_url };
+}
+
+export function createNativeEngine({ origin, token }: PairedConnection, disconnected: (error: unknown) => void): Engine {
+  const store = createStore<EngineState>({
+    kind: "native", busy: true, config: defaultConfig, status: "Connecting to local audio…", inputs: [], outputs: [],
+    rigs: [], captures: [], preset: 0, scene: 0, playing: false, standard_chain: true, outputSupported: false,
+    input_db: 0, output_db: -12, muted: false,
+  });
+  const abort = new AbortController();
+  let finished = false;
+  let devices: Device[] = [];
+  let backend: string | undefined;
+  let inventoryChecked = -Infinity;
+  let scanning = false;
+  let scanStatus: string | null = null;
+  let revision = 0;
+  let pending = 0;
+  let failures = 0;
+  let actions = Promise.resolve();
+  type LevelsRequest = { value: Levels; waiters: { resolve(): void; reject(error: unknown): void }[] };
+  let nextLevels: LevelsRequest | undefined;
+  let sendingLevels = false;
+  const send = <T>(schema: z.ZodMiniType<T>, path: string, options?: RequestOptions) => request(schema, origin, path, { token, signal: abort.signal, ...options });
+
+  function channelLevel(peak: number) {
+    return peak > 0 ? Math.max(0, Math.min(1, 1 + 20 * Math.log10(peak) / 60)) : 0;
+  }
+
+  function apply(state: NativeState, includeLevels = true) {
+    const current = state.config;
+    const reports = state.scan.reports.filter(report =>
+      devices.some(device => device.id === report.device.id));
+    const nativeInputs = devices.filter(device => device.direction !== "Output");
+    const items: Device[] = [{ id: "default", name: "System default" }, ...nativeInputs];
+    if (!items.some(item => item.id === current.input)) items.push({ id: current.input, name: "Saved input" });
+    const inputs = items.map(device => {
+      const report = reports.find(report => report.device.id === device.id);
+      const active = state.active_config?.input === device.id;
+      const levels = active
+        ? state.meters?.input_peaks?.map(channelLevel) ?? []
+        : report?.levels.map(level => channelLevel(level.peak)) ?? [];
+      return { id: device.id, label: device.name, count: device.id === current.input ? current.input_channels : report?.channels || device.input_channels?.[0] || 2,
+        levels, unavailable: Boolean(report?.error), counts: device.input_channels };
+    });
+    const { input_db, output_db, muted, ...snapshot } = state;
+    store.set({
+      ...snapshot, ...(includeLevels && { input_db, output_db, muted }), inputs,
+      outputs: devices.filter(device => device.direction !== "Input"),
+      outputSupported: true,
+      captures: state.captures.map(capture => capture && { ...capture, source: normalizeSource(capture.source) }),
+      status: state.playing ? "" : state.busy ? "Opening native audio…" : "Local audio is idle.",
+    });
+  }
+
+  async function refreshDevices(name: string) {
+    inventoryChecked = performance.now();
+    const result = await send(z.object({ devices: z.array(deviceSchema), backends: z.array(z.string()) }), `/devices${params({ backend: name })}`);
+    devices = result.devices;
+    backend = name;
+    store.set({ backends: result.backends, deviceError: "" });
+  }
+
+  async function poll() {
+    while (!finished) {
+      const before = revision;
+      try {
+        const state = await send(nativeStateSchema, "/state");
+        const name = state.backend ?? state.config.backend;
+        const scanEnded = !state.scan.running && (scanning ||
+          (state.scan.status !== null && state.scan.status !== scanStatus));
+        scanning = state.scan.running;
+        scanStatus = state.scan.status;
+        if (backend !== name || scanEnded || performance.now() - inventoryChecked >= 4000) {
+          try { await refreshDevices(name); } catch (error) { store.set({ deviceError: errorMessage(error) }); }
+        }
+        if (!finished && pending === 0 && before === revision) apply(state);
+        failures = 0;
+      } catch (error) {
+        if (!abort.signal.aborted && ++failures >= 3) {
+          disconnected(error);
+          return;
+        }
+      }
+      await sleep(225, abort.signal).catch(() => {});
+    }
+  }
+
+  function change(path: string, options: RequestOptions, signal?: AbortSignal) {
+    revision++;
+    pending++;
+    const perform = async () => {
+      try {
+        if (signal?.aborted) return;
+        const state = await send(nativeStateSchema, path, options);
+        // Level changes use a separate lane and own those fields.
+        if (!finished) apply(state, false);
+      } finally {
+        revision++;
+        pending--;
+      }
+    };
+    const next = actions.catch(() => {}).then(perform);
+    actions = next;
+    return next;
+  }
+
+  async function sendLevels() {
+    sendingLevels = true;
+    try {
+      while (nextLevels) {
+        const { value, waiters } = nextLevels;
+        nextLevels = undefined;
+        try {
+          const { input_db, output_db, muted } = await send(nativeStateSchema, "/control", {
+            data: { action: "levels", ...value },
+          });
+          if (!finished) store.set({ input_db, output_db, muted });
+          for (const waiter of waiters) waiter.resolve();
+        } catch (error) {
+          for (const waiter of waiters) waiter.reject(error);
+        } finally {
+          revision++;
+          pending -= waiters.length;
+        }
+      }
+    } finally {
+      sendingLevels = false;
+    }
+  }
+
+  function setLevels(value: Levels) {
+    revision++;
+    pending++;
+    return new Promise<void>((resolve, reject) => {
+      nextLevels ??= { value, waiters: [] };
+      nextLevels.value = value;
+      nextLevels.waiters.push({ resolve, reject });
+      if (!sendingLevels) void sendLevels();
+    });
+  }
+
+  const catalog: CatalogService = {
+    session: () => send(nativeSessionSchema, "/catalog/session"),
+    async authorize(signal, selection) {
+      const popup = window.open("", "_blank", "popup,width=960,height=760");
+      if (!popup) throw new Error("Allow pop-ups for ToanWood to open TONE3000.");
+      try {
+        const { url } = await send(z.object({ url: z.url() }), "/catalog/authorize", { data: selection ?? {} });
+        signal.throwIfAborted();
+        popup.location.replace(url);
+        do {
+          await sleep(400, signal);
+          const state = await send(nativeSessionSchema, "/catalog/session");
+          if (state.error) throw new Error(state.error);
+          if (!state.busy) return state.tone_id;
+        } while (!signal.aborted);
+        signal.throwIfAborted();
+        return null;
+      } finally {
+        popup.close();
+        if (signal.aborted) send(z.unknown(), "/catalog/cancel", { data: {} }).catch(() => {});
+      }
+    },
+    async feed(slot, feed, page) {
+      const result = await send(catalogPage(toneSchema), `/catalog/feed${params({ slot, feed, page })}`);
+      return { data: result.data, more: page < (result.total_pages ?? 1) };
+    },
+    tone: id => send(toneSchema, `/catalog/tone${params({ id })}`),
+    models: (tone, architecture, page) => send(catalogPage(modelSchema), `/catalog/models${params({ tone: tone.id, architecture, page })}`),
+    signout: () => send(z.unknown(), "/catalog/signout", { data: {} }),
+  };
+
+  return {
+    store, catalog,
+    async start() {
+      const current = await send(nativeStateSchema, "/state");
+      apply(current);
+      if (!current.requested && !current.playing) await change("/control", { data: { action: "play" } });
+      void poll();
+    },
+    close() {
+      finished = true;
+      abort.abort();
+    },
+    control(data) { return data.action === "levels" ? setLevels(data) : change("/control", { data }); },
+    importFile(slot, file) {
+      const { preset, scene } = store.get();
+      return change(`/capture${params({ preset, scene, slot, name: file.name })}`, { file, timeout: 30000 });
+    },
+    applyTone(slot, tone, model, target, signal) {
+      const { preset, scene } = target;
+      return change("/catalog/apply", { data: { preset, scene, slot, tone: tone.id, model: model.id }, timeout: 45000 }, signal);
+    },
+  };
+}

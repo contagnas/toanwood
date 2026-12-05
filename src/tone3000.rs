@@ -27,13 +27,14 @@ use url::Url;
 pub const DEFAULT_CLIENT_ID: &str = "t3k_pub_dKgKYuVHFT_jXyTgeFjuz5gQbvfpH1Ha";
 const API: &str = "https://www.tone3000.com/api/v1";
 const CALLBACK: &str = "/oauth/callback";
-const AUTH_COMPLETE: &str = r#"<!doctype html>
+const AUTH_COMPLETE: &str = concat!(
+    r#"<!doctype html>
 <meta charset="utf-8"><title>Return to ToanWood</title>
 <p>Done. You can close this tab and return to ToanWood.</p>
-<script>
-try { history.replaceState(null, "", "/oauth/complete"); } catch (_) {}
-window.close();
-</script>"#;
+<script type="module">"#,
+    include_str!(concat!(env!("TOANWOOD_WEB_ROOT"), "/oauth-complete.js")),
+    "</script>",
+);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Architecture {
@@ -302,11 +303,7 @@ impl Client {
         };
         let agent = agent(Duration::from_secs(25));
         match refresh(&agent, &key, &saved) {
-            Ok(tokens) => {
-                let client = Self::new(key, agent, tokens);
-                client.remember(store);
-                Ok(Some(client))
-            }
+            Ok(tokens) => Ok(Some(Self::new(key, agent, tokens))),
             Err(error) if error.is::<ExpiredSignIn>() => {
                 forget_expired(&store, &saved)?;
                 Err(error)
@@ -858,6 +855,8 @@ mod tests {
         })
         .unwrap()
         .unwrap();
+        assert_eq!(store.read().unwrap().as_deref(), Some("initial"));
+        client.remember(store.clone());
         forget_expired(&store, "initial").unwrap();
         assert_eq!(store.read().unwrap().as_deref(), Some("rotated"));
         #[cfg(unix)]
@@ -878,6 +877,28 @@ mod tests {
             .unwrap()
             .is_none()
         );
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn restore_does_not_recreate_credentials_after_signout() {
+        let directory = std::env::temp_dir().join(format!(
+            "toanwood-signout-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        let store = LoginStore(directory.join("token.json"));
+        store.save("original").unwrap();
+        let restored = Client::restore_with("test".into(), store.clone(), |_, _, _| {
+            store.forget().unwrap();
+            Ok(Tokens {
+                access_token: "access".into(),
+                refresh_token: "rotated".into(),
+                expires_in: 120,
+            })
+        })
+        .unwrap();
+        assert!(restored.is_some());
+        assert!(store.read().unwrap().is_none());
         fs::remove_dir(directory).unwrap();
     }
 

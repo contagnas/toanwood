@@ -1,7 +1,7 @@
 use crate::{
     BLOCK, Result,
     effects::{Buffer, Effect, db, time::DelayLine},
-    preset::{Library, SignalGraph},
+    preset::{IrKind, Library, SignalGraph},
 };
 use std::collections::HashMap;
 
@@ -21,6 +21,7 @@ pub struct Graph {
     input: usize,
     output: usize,
     mono_input: bool,
+    reverb: Option<usize>,
 }
 impl Graph {
     pub fn new(graph: &SignalGraph, library: &Library) -> Result<Self> {
@@ -45,6 +46,18 @@ impl Graph {
         }
         let input = *ids.get("__input__").ok_or("graph is missing __input__")?;
         let output = *ids.get("__output__").ok_or("graph is missing __output__")?;
+        let reverb = ids.get(IrKind::Reverb.node_id()).copied();
+        let mut nam_budget = 0;
+        for node in graph
+            .nodes
+            .iter()
+            .filter(|node| node.enabled && node.kind == "nam")
+        {
+            nam_budget += crate::effects::neural::runtime_budget(node, library)?;
+            if nam_budget > 8 * 1024 * 1024 {
+                return Err("Rig exceeds the NAM memory budget".into());
+            }
+        }
         let mut routes = Vec::new();
         for (i, node) in graph.nodes.iter().enumerate() {
             let mut incoming = Vec::new();
@@ -58,11 +71,11 @@ impl Graph {
                 let mixer = node.kind == "mixer";
                 let mut gain = [edge.gain; 2];
                 let mut delay = None;
-                if mixer {
-                    let port = edge.to_port;
-                    if port > 15 {
-                        return Err("mixer input port exceeds 15".into());
-                    }
+                let port = edge.to_port;
+                if mixer && port > 15 {
+                    return Err("mixer input port exceeds 15".into());
+                }
+                if mixer && node.enabled {
                     let level = if node.p(&format!("mute_{port}"), 0.0) > 0.5 {
                         0.0
                     } else {
@@ -140,7 +153,15 @@ impl Graph {
             input,
             output,
             mono_input,
+            reverb,
         })
+    }
+    pub fn set_reverb_mix(&mut self, mix: f32) {
+        if let Some(index) = self.reverb
+            && let Effect::Convolution(effect) = &mut self.stages[index].effect
+        {
+            effect.set_mix(mix);
+        }
     }
     pub fn process(&mut self, input: &Buffer, output: &mut Buffer) {
         let input = if self.mono_input {

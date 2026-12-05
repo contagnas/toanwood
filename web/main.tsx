@@ -1,22 +1,37 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Catalog } from "./catalog.jsx";
-import { createBrowserEngine } from "./browser.js";
-import { connectFromPopup, createNativeEngine, findLocalServer, LocalAudioUnavailable, waitForLocalServer } from "./local-server.js";
-import { SLOTS, httpsUrl } from "./tone3000.js";
+import { Catalog } from "./catalog.tsx";
+import { createBrowserEngine } from "./browser.ts";
+import { connectFromPopup, createNativeEngine, findLocalServer, LocalAudioUnavailable, waitForLocalServer, type PairedConnection } from "./local-server.ts";
+import { SLOTS, httpsUrl } from "./tone3000.ts";
+
+import {
+  ampKindSchema, errorMessage, type AnalysisState, type AudioConfig, type CaptureSource,
+  type ControlHandler, type Engine, type EngineState, type InputDevice, type Levels, type Perform, type Slot, type Task,
+} from "./types.ts";
+
+type LocalSetup = "starting" | "ready" | "unavailable" | null;
+type CatalogTarget = { slot: Slot; source?: CaptureSource | undefined };
+type Route = (patch: Partial<AudioConfig>) => Promise<void>;
+interface AudioControls {
+  state: EngineState;
+  control: ControlHandler;
+}
 
 const pitchNames = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
 
-function TopBar({ children }) {
+function TopBar({ children }: { children?: ReactNode }) {
   return <header className="topbar"><div className="topbar-inner">
     <div className="brand"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>ToanWood</div>
     <div className="engine-controls">{children}</div>
   </div></header>;
 }
 
-function Stage({ slot, state, engine, control, openCatalog, perform }) {
+function Stage({ slot, state, engine, control, openCatalog, perform }: AudioControls & {
+  slot: Slot; engine: Engine; openCatalog(slot: Slot, source?: CaptureSource): void; perform: Perform;
+}) {
   const { label, format } = SLOTS[slot];
-  const file = useRef();
+  const file = useRef<HTMLInputElement>(null);
   const capture = state.captures?.[slot];
   const source = capture?.source;
   const fallback = ["Empty", state.stock_amp ?? "No amp loaded", "No cabinet loaded", state.stock_room ? "Built-in room" : "No reverb loaded"][slot];
@@ -30,12 +45,15 @@ function Stage({ slot, state, engine, control, openCatalog, perform }) {
       <strong data-filename title={capture?.name ?? fallback}>{capture?.name ?? fallback}</strong>
       {slot === 2 && state.amp_kind === "amp_and_cab" && <span className="stage-note">Bypassed by Amp + Cab</span>}
       {source && <button className="capture-source" disabled={disabled} onClick={() => openCatalog(slot, source)}>
-        {httpsUrl(source.image) && <img src={source.image} alt="" referrerPolicy="no-referrer" />}
+        {httpsUrl(source.image) && <img src={httpsUrl(source.image)} alt="" referrerPolicy="no-referrer" />}
         <span><img className="source-logo" src="./tone3000-logo.png" alt="TONE3000" /><span data-attribution>{source.title} · @{source.creator}</span></span>
       </button>}
       {slot === 1 && capture && <label>Capture type
         <select value={state.amp_kind ?? "unknown"} disabled={disabled}
-          onChange={event => control({ ...target, action: "amp_kind", kind: event.target.value })}>
+          onChange={event => {
+            const kind = ampKindSchema.parse(event.target.value);
+            void control({ ...target, action: "amp_kind", kind });
+          }}>
           <option value="unknown" disabled={state.kind === "native"}>Automatic</option>
           <option value="head">Amp head</option><option value="amp_and_cab">Amp + cab</option>
         </select>
@@ -45,22 +63,22 @@ function Stage({ slot, state, engine, control, openCatalog, perform }) {
     </div>
     <div className="stage-actions">
       <input type="file" id={["pedal-file", "amp-file", "cab-file", "room-file"][slot]} ref={file} accept={isNam ? ".nam" : ".wav"} hidden onChange={event => {
-        const selected = event.target.files[0];
+        const selected = event.target.files?.[0];
         event.target.value = "";
-        if (selected) perform(() => engine.importFile(slot, selected));
+        if (selected) void perform(() => engine.importFile(slot, selected));
       }} />
-      <button type="button" disabled={disabled} onClick={() => file.current.click()} aria-label={`Load ${label.toLowerCase()} ${extension}`}>Load {extension}</button>
+      <button type="button" disabled={disabled} onClick={() => file.current?.click()} aria-label={`Load ${label.toLowerCase()} ${extension}`}>Load {extension}</button>
       {capture && <button type="button" disabled={disabled} onClick={() => control({ ...target, action: "clear" })} aria-label={`Clear ${label.toLowerCase()}`}>Clear</button>}
       <button type="button" disabled={disabled} onClick={() => openCatalog(slot)} aria-label={`Browse TONE3000 for ${label.toLowerCase()}`}>TONE3000</button>
     </div>
   </li>;
 }
 
-function RigMix({ value, change, disabled }) {
+function RigMix({ value, change, disabled }: { value: number; change(mix: number): Promise<void>; disabled: boolean }) {
   const [draft, setDraft] = useState(Math.round(value * 100));
   useEffect(() => { setDraft(Math.round(value * 100)); }, [value]);
   function submit() {
-    if (draft !== Math.round(value * 100)) change(draft / 100);
+    if (draft !== Math.round(value * 100)) void change(draft / 100);
   }
   return <label>Mix
     <input type="range" min="0" max="100" disabled={disabled} value={draft}
@@ -69,8 +87,8 @@ function RigMix({ value, change, disabled }) {
   </label>;
 }
 
-function RigPicker({ state, control }) {
-  const [rename, setRename] = useState(null);
+function RigPicker({ state, control }: AudioControls) {
+  const [rename, setRename] = useState<string | null>(null);
   const current = state.rigs?.[state.preset];
   const browser = state.kind === "browser";
   return <div className="rig-controls">
@@ -79,7 +97,7 @@ function RigPicker({ state, control }) {
         {state.rigs?.map((rig, i) => <option value={i} key={i}>{rig.name}</option>)}
       </select>
     </label>
-    {current?.scenes.length > 1 && <label className="rig-picker">Scene
+    {current && current.scenes.length > 1 && <label className="rig-picker">Scene
       <select value={state.scene} disabled={state.busy} onChange={event => control({ action: "rig", preset: state.preset, scene: +event.target.value })}>
         {current.scenes.map((scene, i) => <option value={i} key={i}>{scene}</option>)}
       </select>
@@ -89,7 +107,7 @@ function RigPicker({ state, control }) {
       <button type="button" disabled={state.busy} onClick={() => setRename(current.name)}>Rename</button>
       {rename !== null && <form className="rig-rename" onSubmit={event => {
         event.preventDefault();
-        control({ action: "rename", preset: state.preset, name: rename });
+        void control({ action: "rename", preset: state.preset, name: rename });
         setRename(null);
       }}>
         <input aria-label="Rig name" required value={rename} autoFocus onChange={event => setRename(event.target.value)} />
@@ -100,7 +118,9 @@ function RigPicker({ state, control }) {
   </div>;
 }
 
-function GuitarInputs({ inputs, config, disabled, native, route }) {
+function GuitarInputs({ inputs, config, disabled, native, route }: {
+  inputs: InputDevice[]; config: AudioConfig; disabled: boolean; native: boolean; route: Route;
+}) {
   return <fieldset className="guitar-inputs" disabled={disabled}>
     <legend>Guitar input</legend>
     <div className="input-list">{inputs.map(device => <div className="input-device" key={device.id}>
@@ -111,11 +131,11 @@ function GuitarInputs({ inputs, config, disabled, native, route }) {
             checked={config.input === device.id && config.channel === channel}
             aria-label={`${device.label}, channel ${channel + 1}`}
             onChange={() => {
-              const change = { input: device.id, channel };
+              const change: Partial<AudioConfig> = { input: device.id, channel };
               if (native && device.id !== config.input) {
                 change.input_channels = device.counts?.find(count => count >= channel + 1) ?? device.count;
               }
-              route(change);
+              void route(change);
             }} />Channel {channel + 1}</label>
           <meter min="0" max="1" value={device.levels[channel] ?? 0} aria-label={`${device.label}, channel ${channel + 1} signal`} />
         </div>)}</div>
@@ -124,27 +144,31 @@ function GuitarInputs({ inputs, config, disabled, native, route }) {
   </fieldset>;
 }
 
-function GainControls({ state, control }) {
+function GainControls({ state, control }: AudioControls) {
   const [levels, setLevels] = useState({ input_db: state.input_db ?? 0, output_db: state.output_db ?? -12, muted: state.muted ?? false });
-  const timer = useRef();
-  const pending = useRef(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [applyingLevels, setApplyingLevels] = useState(false);
+  const revision = useRef(0);
   const latest = useRef(levels);
   useEffect(() => {
-    if (!pending.current) {
+    if (!applyingLevels) {
       const next = { input_db: state.input_db ?? 0, output_db: state.output_db ?? -12, muted: state.muted ?? false };
       latest.current = next;
       setLevels(next);
     }
-  }, [state.input_db, state.output_db, state.muted]);
+  }, [state.input_db, state.output_db, state.muted, applyingLevels]);
   useEffect(() => () => clearTimeout(timer.current), []);
-  function change(patch) {
+  function change(patch: Partial<Levels>) {
     latest.current = { ...latest.current, ...patch };
     setLevels(latest.current);
     clearTimeout(timer.current);
-    pending.current = true;
-    const action = { ...latest.current, action: "levels" };
+    setApplyingLevels(true);
+    const request = ++revision.current;
+    const action = { ...latest.current, action: "levels" as const };
     const apply = () => {
-      control(action).finally(() => { pending.current = false; });
+      void control(action).finally(() => {
+        if (request === revision.current) setApplyingLevels(false);
+      });
     };
     if (state.kind === "native" && !("muted" in patch)) timer.current = setTimeout(apply, 75);
     else apply();
@@ -155,10 +179,11 @@ function GainControls({ state, control }) {
     <div className="level-label"><label htmlFor="output-level">Output level</label><output>{levels.output_db} dB</output></div>
     <input id="output-level" type="range" min="-60" max="6" value={levels.output_db} onChange={event => change({ output_db: +event.target.value })} />
     <label className="mute"><input type="checkbox" checked={levels.muted} onChange={event => change({ muted: event.target.checked })} />Mute output</label>
+    {applyingLevels && <span role="status">Applying levels…</span>}
   </>;
 }
 
-function Analysis({ data, control }) {
+function Analysis({ data, control }: { data: AnalysisState | undefined; control: ControlHandler }) {
   if (!data) return null;
   const pitch = data.pitch;
   return <details className="input-analysis" open={data.enabled || undefined}>
@@ -176,8 +201,8 @@ function Analysis({ data, control }) {
   </details>;
 }
 
-function Diagnostics({ state }) {
-  const fmt = value => Number.isFinite(value) ? `${(value * 1000).toFixed(1)} ms` : "Unavailable";
+function Diagnostics({ state }: { state: EngineState }) {
+  const fmt = (value?: number) => value !== undefined && Number.isFinite(value) ? `${(value * 1000).toFixed(1)} ms` : "Unavailable";
   const browser = state.diagnostics;
   const native = state.meters;
   return <>
@@ -190,6 +215,8 @@ function Diagnostics({ state }) {
         <div><dt>Capture estimate</dt><dd>{fmt(browser.capture)}</dd></div>
         <div><dt>Browser output estimate</dt><dd>{fmt(browser.playback)}</dd></div>
         <div><dt>Output device estimate</dt><dd>{fmt(browser.device)}</dd></div>
+        <div><dt>DSP worker buffer</dt><dd>{fmt(browser.dspFrames / 48000)}</dd></div>
+        <div><dt>DSP underruns</dt><dd>{browser.underruns}</dd></div>
       </dl>
     </>}
     {native && <>
@@ -203,10 +230,10 @@ function Diagnostics({ state }) {
   </>;
 }
 
-function AudioSetup({ state, control }) {
+function AudioSetup({ state, control }: AudioControls) {
   const config = state.config;
   const native = state.kind === "native";
-  const route = patch => control({ action: "route", config: { ...config, ...patch } });
+  const route: Route = patch => control({ action: "route", config: { ...config, ...patch } });
   const defaultId = native ? "default" : "";
   const buffers = native ? [32, 64, 128, 256, 512, 1024, 2048] : [128, 256, 0];
   if (config.buffer_frames > 0 && !buffers.includes(config.buffer_frames)) buffers.push(config.buffer_frames);
@@ -237,11 +264,11 @@ function AudioSetup({ state, control }) {
     </select></label>
     {native && <details className="advanced-audio">
       <summary>Advanced</summary>
-      {["input_channels", "output_channels"].map(name =>
+      {(["input_channels", "output_channels"] as const).map(name =>
         <label key={name}>{name === "input_channels" ? "Input channels" : "Output channels"}
           <select value={config[name] ?? 2} disabled={state.busy} onChange={event => {
             const count = +event.target.value;
-            route({ [name]: count, ...(name === "input_channels" && { channel: Math.min(config.channel, count - 1) }) });
+            void route({ [name]: count, ...(name === "input_channels" && { channel: Math.min(config.channel, count - 1) }) });
           }}>{Array.from({ length: 32 }, (_, i) => <option key={i}>{i + 1}</option>)}</select></label>)}
       <label>Extra output latency <select value={config.latency_us ?? 0} disabled={state.busy} onChange={event => route({ latency_us: +event.target.value })}>
         {[...new Set([0, 1000, 2000, 5000, 10000, 20000, 40000, 100000, config.latency_us ?? 0])]
@@ -251,23 +278,30 @@ function AudioSetup({ state, control }) {
     <hr />
     <GainControls state={state} control={control} />
     <Analysis data={state.analysis} control={control} />
-    {(state.status || state.error || state.storage_error || state.deviceError) &&
-      <p className="hint" id="status" data-error={Boolean(state.error || state.storage_error || state.deviceError)} role="status">
-        {state.error || state.storage_error || state.deviceError || state.status}
+    {(state.status || state.error || state.deviceError) &&
+      <p className="hint" id="status" data-error={Boolean(state.error || state.deviceError)} role="status">
+        {state.error || state.deviceError || state.status}
       </p>}
+    {state.storage_error && <>
+      <p className="hint" data-error="true" role="status">{state.storage_error}</p>
+      {state.kind === "browser" &&
+        <button type="button" disabled={state.busy} onClick={() => control({ action: "retry_storage" })}>Save current settings and rig</button>}
+    </>}
     <Diagnostics state={state} />
   </aside>;
 }
 
-function EngineView({ engine, connect, connecting, connectionError, localSetup }) {
+function EngineView({ engine, connect, connecting, connectionError, localSetup }: {
+  engine: Engine; connect(): Promise<void>; connecting: boolean; connectionError: string; localSetup: LocalSetup;
+}) {
   const state = useSyncExternalStore(engine.store.subscribe, engine.store.get);
-  const [catalog, setCatalog] = useState(null);
+  const [catalog, setCatalog] = useState<CatalogTarget | null>(null);
   const [error, setError] = useState("");
-  const perform = useCallback(async task => {
+  const perform = useCallback(async (task: Task) => {
     setError("");
-    try { await task(); } catch (error) { setError(error.message); }
+    try { await task(); } catch (error) { setError(errorMessage(error)); }
   }, []);
-  const control = action => perform(() => engine.control(action));
+  const control: ControlHandler = action => perform(() => engine.control(action));
   const audioState = state.playing ? "running" : state.busy ? "starting" : "stopped";
   return <>
     <TopBar>
@@ -290,7 +324,7 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
         </div>}
         <div className="endpoint"><span aria-hidden="true" />Guitar input</div>
         {state.rigs?.length > 0 && !state.standard_chain && <p className="hint">This rig has a custom signal chain.</p>}
-        <ol className="stages">{SLOTS.map((slot, i) => <Stage slot={i} key={slot.label} state={state} engine={engine} control={control}
+        <ol className="stages">{SLOTS.map(({ slot, label }) => <Stage slot={slot} key={label} state={state} engine={engine} control={control}
           openCatalog={(slot, source) => setCatalog({ slot, source })} perform={perform} />)}</ol>
         <div className="endpoint"><span aria-hidden="true" />Audio output</div>
       </section>
@@ -301,17 +335,17 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
 }
 
 function App() {
-  const ref = useRef();
+  const ref = useRef<Engine | null>(null);
   const switching = useRef(false);
   const pairing = useRef(false);
   const alive = useRef(true);
-  const [engine, setEngine] = useState(null);
+  const [engine, setEngine] = useState<Engine | null>(null);
   const [connectionError, setConnectionError] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [available, setAvailable] = useState(false);
-  const [localSetup, setLocalSetup] = useState(null);
+  const [localSetup, setLocalSetup] = useState<LocalSetup>(null);
 
-  const switchTo = useCallback(async connection => {
+  const switchTo = useCallback(async (connection: PairedConnection | null): Promise<void> => {
     if (!alive.current || switching.current) return;
     if (connection && ref.current?.store.get().kind === "native") return;
     switching.current = true;
@@ -319,10 +353,10 @@ function App() {
       await ref.current?.close();
       if (!alive.current) return;
       const browser = () => createBrowserEngine();
-      const next = connection ? createNativeEngine(connection, () => {
+      const next: Engine = connection ? createNativeEngine(connection, () => {
         if (alive.current && ref.current === next) {
           setConnectionError("The local audio server disconnected. Using browser audio.");
-          switchTo(null);
+          void switchTo(null);
         }
       }) : browser();
       ref.current = next;
@@ -334,7 +368,7 @@ function App() {
       }
       next.start().catch(async error => {
         if (alive.current && ref.current === next && connection) {
-          setConnectionError(error.message);
+          setConnectionError(errorMessage(error));
           await switchTo(null);
         }
       });
@@ -349,27 +383,27 @@ function App() {
       if (pairing.current || ref.current?.store.get().kind === "native") return;
       const connection = await findLocalServer().catch(() => null);
       if (!pairing.current && alive.current) {
-        if (connection?.token) switchTo(connection);
+        if (connection?.token) void switchTo({ origin: connection.origin, token: connection.token });
         else if (!ref.current && connection) setAvailable(true);
         else if (!ref.current) {
           setAvailable(false);
-          switchTo(null);
+          void switchTo(null);
         } else {
           setLocalSetup(previous => connection ? "ready" : previous === "ready" ? null : previous);
         }
       }
     }
-    detect();
+    void detect();
     const timer = setInterval(detect, 6000);
     const hide = () => {
       alive.current = false;
-      ref.current?.close();
+      void ref.current?.close();
       ref.current = null;
     };
-    const show = event => {
+    const show = (event: PageTransitionEvent) => {
       if (event.persisted) {
         alive.current = true;
-        detect();
+        void detect();
       }
     };
     window.addEventListener("pagehide", hide);
@@ -398,7 +432,7 @@ function App() {
         connection = await connectFromPopup();
       }
       if (!alive.current) return;
-      if (connection.token) await switchTo(connection);
+      if (connection.token) await switchTo({ origin: connection.origin, token: connection.token });
       else setLocalSetup("ready");
     } catch (error) {
       if (!alive.current) return;
@@ -407,7 +441,7 @@ function App() {
         setLocalSetup("unavailable");
         if (!ref.current) await switchTo(null);
       }
-      setConnectionError(error.message);
+      setConnectionError(errorMessage(error));
     } finally {
       pairing.current = false;
       setConnecting(false);
@@ -421,11 +455,13 @@ function App() {
         <h1>Local audio available</h1>
         <div className="catalog-actions">
           <button className="primary" disabled={connecting} onClick={connect}>Connect local audio</button>
-          <button disabled={connecting} onClick={() => { setLocalSetup("ready"); switchTo(null); }}>Use browser audio</button>
+          <button disabled={connecting} onClick={() => { setLocalSetup("ready"); void switchTo(null); }}>Use browser audio</button>
         </div>
         {connectionError && <p className="hint" data-error="true" role="status">{connectionError}</p>}
       </section> : <p role="status">Opening audio…</p>}
     </main></>;
 }
 
-createRoot(document.getElementById("root")).render(<App />);
+const root = document.getElementById("root");
+if (!root) throw new Error("ToanWood root element is missing.");
+createRoot(root).render(<App />);

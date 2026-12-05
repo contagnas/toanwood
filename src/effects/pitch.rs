@@ -18,10 +18,14 @@ impl Shifter {
         }
     }
     pub fn set_pitch(&mut self, semitones: f32) {
-        self.ratio = 2.0f32.powf(semitones / 12.0);
+        self.ratio = 2.0f32.powf(semitones.clamp(-36.0, 36.0) / 12.0);
     }
     pub fn tick(&mut self, input: [f32; 2]) -> [f32; 2] {
         if (self.ratio - 1.0).abs() < 1e-6 {
+            for (line, sample) in self.lines.iter_mut().zip(input) {
+                line.push(sample);
+            }
+            // Hold the read-head phase while the two heads are bypassed.
             return input;
         }
         let phase2 = (self.phase + 0.5) % 1.0;
@@ -184,5 +188,28 @@ impl Synth {
         output *=
             self.gain * self.envelope.min(0.5) * if self.envelope > self.gate { 1.0 } else { 0.0 };
         std::array::from_fn(|ch| x[ch] * (1.0 - self.mix) + output * self.mix)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unison_updates_history_before_transposing_in_either_direction() {
+        for semitones in [-12.0, 12.0] {
+            let mut shifter = Shifter::new(semitones);
+            for _ in 0..4096 {
+                shifter.tick([-0.4, 0.4]);
+            }
+            shifter.set_pitch(0.0);
+            for _ in 0..4096 {
+                assert_eq!(shifter.tick([0.3, -0.2]), [0.3, -0.2]);
+            }
+            shifter.set_pitch(semitones);
+            let output = shifter.tick([0.3, -0.2]);
+            assert!((output[0] - 0.3).abs() < 0.0001);
+            assert!((output[1] + 0.2).abs() < 0.0001);
+        }
     }
 }
