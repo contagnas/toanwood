@@ -29,7 +29,7 @@
           <p>Paste this command into a terminal. It installs for your account on x86-64 or ARM64.</p>
           <p><code id="linux-command">curl -fsSL https://toanwood.com/install.sh | bash</code></p>
           <p><button id="copy-command" type="button" hidden>Copy install command</button> <a href="/install.sh">View install script</a></p>
-          <p>Supports ALSA, JACK, and PulseAudio, including PipeWire through its JACK or PulseAudio service.</p>
+          <p>The installer tests the system build with ALSA, JACK, and PulseAudio, then uses the static PulseAudio build if needed. PipeWire works through its PulseAudio service with either build.</p>
         </section>
       </details>
       <template id="browser-option"><p><a href="/">Use ToanWood in your browser</a></p></template>

@@ -105,15 +105,6 @@
               exec nix develop --command bazel build //:toanwood "$@"
             '';
           };
-        } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          linux-audio-runtime = pkgs.writeShellApplication {
-            name = "toanwood-patch-audio-runtime";
-            runtimeInputs = [ pkgs.patchelf ];
-            text = ''
-              exec patchelf --set-interpreter ${pkgs.stdenv.cc.bintools.dynamicLinker} \
-                --add-rpath ${nixpkgs.lib.makeLibraryPath (runtimeLibrariesFor pkgs)} "$1"
-            '';
-          };
         });
 
       apps = forAllSystems (system: {
