@@ -4,8 +4,8 @@ Install [ToanWood Local](https://toanwood.com/downloads/) on the machine with
 the guitar interface. The Windows installer adds a Start menu entry. The
 universal Mac package installs ToanWood Local in Applications. On Linux, the
 installer puts the executable under `$XDG_DATA_HOME/toanwood/bin` and adds a
-desktop entry. It tests the system build with ALSA, JACK, and PulseAudio and
-falls back to the static PulseAudio build if the system build cannot start.
+desktop entry. It checks the system loader and shared libraries before downloading
+either the system build with ALSA, JACK, and PulseAudio or the static PulseAudio build.
 PipeWire works through its PulseAudio service with either build or through
 JACK with the system build. To choose the static build explicitly, use
 `curl -fsSL https://toanwood.com/install.sh | bash -s -- --portable`.

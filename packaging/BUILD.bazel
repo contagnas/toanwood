@@ -8,9 +8,9 @@ exports_files(
 
 binary(
     name = "assemble",
-    srcs = ["assemble.rs", "installers.rs"],
+    srcs = ["assemble.rs", "installers.rs", "linux.rs"],
     crate_root = "assemble.rs",
-    deps = ["@crates//:embala-msi", "@crates//:embala-pkg", "@crates//:sha2"],
+    deps = ["@crates//:embala-msi", "@crates//:embala-pkg", "@crates//:goblin", "@crates//:sha2"],
 )
 
 macos_launcher(

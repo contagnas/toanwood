@@ -25,6 +25,7 @@ crate.spec(package = "webbrowser", version = "=1.2.7")
 crate.spec(package = "ureq", version = "=3.5.2", default_features = False, features = ["rustls"])
 crate.spec(package = "embala-msi", version = "=0.6.0")
 crate.spec(package = "embala-pkg", version = "=0.6.0")
+crate.spec(package = "goblin", version = "=0.10.7", default_features = False, features = ["std", "elf32", "elf64", "endian_fd"])
 crate.annotation(
     crate = "embala-msi",
     patches = ["//bazel/patches:embala_msi_user_install.patch"],
