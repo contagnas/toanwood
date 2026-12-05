@@ -123,11 +123,13 @@ fn main() -> Result<()> {
         &arm.ok_or("Missing Apple silicon build")?,
     )?;
     let mut script = fs::read_to_string(linux_script)?;
-    for (arch, placeholder) in [
+    for (name, placeholder) in [
         ("x86_64", "@SHA256_X86_64@"),
         ("aarch64", "@SHA256_AARCH64@"),
+        ("x86_64-system-audio", "@SHA256_SYSTEM_X86_64@"),
+        ("aarch64-system-audio", "@SHA256_SYSTEM_AARCH64@"),
     ] {
-        let executable = downloads.join(format!("toanwood-local-linux-{arch}"));
+        let executable = downloads.join(format!("toanwood-local-linux-{name}"));
         script = script.replace(
             placeholder,
             &format!("{:x}", Sha256::digest(fs::read(executable)?)),

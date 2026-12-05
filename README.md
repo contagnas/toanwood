@@ -23,8 +23,8 @@ Omit `-- serve` to open the local UI automatically. Use `nix run . -- serve`
 from a checkout. Bazel builds the React UI and native Rust audio server from
 the flake source. The server restores your saved rigs
 and starts audio when routing is configured. Choose an interface and channel in
-**Audio setup**. JACK, ALSA, Core Audio, and WASAPI run through the existing native
-audio engine. Use the instrument/Hi-Z input and disable the interface's direct
+**Audio setup**. The native engine supports ALSA, JACK, PulseAudio, Core Audio,
+and WASAPI. Use the instrument/Hi-Z input and disable the interface's direct
 monitoring to hear the processed signal.
 
 The native server owns the rig workspace, device routing, audio processing, input
@@ -148,10 +148,10 @@ bazel run //:toanwood -- render --nam amp-head.nam --ir speaker.wav \
 
 CPAL uses the platform default unless Automatic infers a backend from the device
 IDs or **Backend** / `--backend` selects another compiled host.
-macOS (14.2+) uses CoreAudio, Windows uses WASAPI, and Linux includes ALSA
-and JACK. JACK can connect through PipeWire's JACK compatibility library, which
-the Linux Nix shell supplies. Native PipeWire/PulseAudio backends and ASIO are
-not enabled. JACK requires a running server; it does not start one for you.
+macOS (14.2+) uses CoreAudio, Windows uses WASAPI, and Linux includes ALSA,
+JACK, and PulseAudio. For PipeWire, use either its JACK compatibility library
+or its PulseAudio service. The Linux Nix shell supplies the JACK library.
+JACK requires a running server.
 
 Device lists and IDs belong to a backend; explicitly switching backends resets
 both device selections. In Automatic mode, changing a qualified device ID also
@@ -205,7 +205,7 @@ actions use `PATH=/nonexistent`, and action network access is disabled.
 dependencies. Cargo is only used internally by Bazel's dependency resolver.
 
 The static Linux release uses musl and the PulseAudio protocol, supported by
-PulseAudio and PipeWire's PulseAudio service. The ALSA/JACK builds link ALSA
+PulseAudio and PipeWire's PulseAudio service. The Linux system-audio builds link ALSA
 through an ELF interface generated from pinned `alsa-sys`
 bindings. This file exports symbol names only and is never a runtime library;
 the real `libasound.so.2` comes from Nix/the OS. No ALSA headers or `pkg-config`
@@ -246,7 +246,7 @@ to receive its redirect.
 
 The local audio server, DSP, NAM inference, FFT convolution and archive handling
 are Rust. The runtime is not entirely Rust: CPAL calls native audio APIs
-(ALSA/JACK/PipeWire on Linux, CoreAudio on macOS, WASAPI on Windows), and the
+(ALSA/JACK/PulseAudio on Linux, CoreAudio on macOS, WASAPI on Windows), and the
 window/graphics layer uses system libraries and OpenGL drivers. There is no
 remaining JUCE or application C++ engine. The Bazel toolchain also includes
 small C/C++ linking support: a generated, link-only ALSA interface and

@@ -29,16 +29,17 @@
           <p>Paste this command into a terminal. It installs for your account on x86-64 or ARM64.</p>
           <p><code id="linux-command">curl -fsSL https://toanwood.com/install.sh | bash</code></p>
           <p><button id="copy-command" type="button" hidden>Copy install command</button> <a href="/install.sh">View install script</a></p>
-          <p>The app uses PulseAudio or PipeWire’s PulseAudio service.</p>
+          <p>Supports ALSA, JACK, and PulseAudio, including PipeWire through its JACK or PulseAudio service.</p>
         </section>
       </details>
       <template id="browser-option"><p><a href="/">Use ToanWood in your browser</a></p></template>
       <p>After installation, choose <strong>Connect local audio</strong> on ToanWood.</p>
       <details>
-        <summary>Linux builds for ALSA and JACK</summary>
+        <summary>Portable Linux downloads</summary>
+        <p>The static builds work with PulseAudio and PipeWire’s PulseAudio service.</p>
         <ul>
-          <li><a download href="toanwood-local-linux-x86_64-system-audio">Linux x86-64</a></li>
-          <li><a download href="toanwood-local-linux-aarch64-system-audio">Linux ARM64</a></li>
+          <li><a download href="toanwood-local-linux-x86_64">Linux x86-64</a></li>
+          <li><a download href="toanwood-local-linux-aarch64">Linux ARM64</a></li>
         </ul>
       </details>
       <p><a href="/">Return to ToanWood</a> · <a href="/LICENSE">MIT license</a> · <a href="/THIRD_PARTY_NOTICES.md">Third-party notices</a></p>

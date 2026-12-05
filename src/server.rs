@@ -394,8 +394,8 @@ impl Native {
         })
     }
 
-    fn finish(&mut self) {
-        self.setup.session.stop();
+    fn finish(&mut self) -> bool {
+        let audio_closed = self.setup.session.shutdown();
         let stamp = self.stamp();
         if let Some(workspace) = &mut self.setup.workspace {
             workspace.finish(stamp, &self.setup.session.library);
@@ -406,6 +406,7 @@ impl Native {
             self.setup.output_db,
             true,
         );
+        audio_closed
     }
 }
 
@@ -898,10 +899,25 @@ pub fn run(mut setup: Setup, options: Options) -> Result<()> {
         }
         thread::sleep(POLL);
     }
-    app.native.lock().unwrap().finish();
+    let audio_closed = app.native.lock().unwrap().finish();
     app.catalog.cancel();
     // An in-flight HTTP upload or remote catalog request must not keep audio alive on exit.
     drop(workers);
+    if !audio_closed {
+        eprintln!("The audio backend did not close in time. Exiting ToanWood.");
+        // Exit handlers in the driver can also block if the audio worker
+        // is stuck. The workspace and routing have already been saved.
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn _exit(status: i32) -> !;
+            }
+            // SAFETY: POSIX _exit terminates the entire process and never returns.
+            unsafe { _exit(0) }
+        }
+        #[cfg(not(unix))]
+        std::process::exit(0);
+    }
     Ok(())
 }
 

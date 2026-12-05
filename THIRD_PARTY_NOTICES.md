@@ -28,11 +28,11 @@ Dependencies retain their upstream licenses:
 | ringbuf | MIT OR Apache-2.0 | Bounded capture/playback queue |
 | alsa / alsa-sys | MIT OR Apache-2.0 | CPAL's Linux ALSA backend |
 | jack / jack-sys | MIT OR Apache-2.0 | Optional JACK backend |
-| pulseaudio | MIT | PulseAudio protocol client in the static Linux builds |
+| pulseaudio | MIT | PulseAudio protocol client for Linux |
 | zip | MIT | Preset archive reader |
 
 Full license texts ship with the corresponding dependency sources downloaded
-by Bazel. The Linux ALSA/JACK builds use the operating system's ALSA library,
+by Bazel. The Linux system-audio builds use the operating system's ALSA library,
 licensed separately under LGPL-2.1-or-later.
 
 Windows links import libraries supplied by the pinned Rust/Windows crates and

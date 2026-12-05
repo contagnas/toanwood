@@ -45,7 +45,12 @@ fn host_id(backend: &str) -> Result<cpal::HostId> {
         // connect to the sound server every time the UI polls for state.
         #[cfg(all(target_os = "linux", target_env = "musl"))]
         return Ok(cpal::HostId::PulseAudio);
-        #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        {
+            static DEFAULT: std::sync::OnceLock<cpal::HostId> = std::sync::OnceLock::new();
+            return Ok(*DEFAULT.get_or_init(|| cpal::default_host().id()));
+        }
+        #[cfg(not(target_os = "linux"))]
         return Ok(cpal::default_host().id());
     }
     let id = cpal::ALL_HOSTS

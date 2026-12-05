@@ -6,6 +6,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use toanwood::{
     Result,
@@ -176,6 +177,27 @@ impl Session {
         // Also queues a stop after any in-flight start.
         self.send(Command::Stop);
     }
+    pub fn shutdown(&mut self) -> bool {
+        let Some(worker) = self.worker.take() else {
+            return true;
+        };
+        self.requested.store(false, Ordering::Relaxed);
+        self.controls.mute.store(true, Ordering::Relaxed);
+        let _ = self.commands.send(Command::Shutdown);
+
+        // Native backends can block while closing a device. Give the worker
+        // time to release it normally, then let process exit release it.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if worker.is_finished() {
+            let _ = worker.join();
+            true
+        } else {
+            false
+        }
+    }
     fn send(&mut self, command: Command) {
         match self.commands.send(command) {
             Ok(()) => {
@@ -234,14 +256,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        self.requested.store(false, Ordering::Relaxed);
-        self.controls
-            .mute
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.commands.send(Command::Shutdown);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -327,5 +342,20 @@ mod tests {
         wait_idle(&mut s);
         assert!(s.active.is_none());
         assert!(!s.stopping);
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_indefinitely_for_the_audio_backend() {
+        let mut session = Session::new(Library::factory().unwrap(), 0.0, -12.0).unwrap();
+        assert!(session.shutdown());
+
+        let (release, blocked_driver) = mpsc::channel();
+        session.worker = Some(thread::spawn(move || {
+            let _ = blocked_driver.recv_timeout(Duration::from_secs(3));
+        }));
+        assert!(!session.shutdown());
+
+        release.send(()).expect("shutdown waited for the blocked driver");
+        assert!(session.controls.mute.load(Ordering::Relaxed));
     }
 }
