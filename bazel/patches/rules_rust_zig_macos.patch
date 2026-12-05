@@ -1,0 +1,13 @@
+--- a/rust/private/rustc.bzl
++++ b/rust/private/rustc.bzl
+@@ -1187,7 +1187,8 @@
+             # Split link args into individual "--codegen=link-arg=" flags to handle nested spaces.
+             # Additional context: https://github.com/rust-lang/rust/pull/36574
+             rustc_flags.add_all(link_args, format_each = "--codegen=link-arg=%s")
+ 
+-            if remap_path_prefix != None and _should_add_oso_prefix(
++            # Zig 0.15's Mach-O linker does not accept -oso_prefix.
++            if remap_path_prefix != None and "zig_config/" not in ld.replace("\\", "/") and _should_add_oso_prefix(
+                 toolchain,
+             ):
+                 if ld_is_direct_driver:

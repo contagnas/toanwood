@@ -1,0 +1,22 @@
+load("//bazel/rules:rust.bzl", "binary")
+load(":macos.bzl", "macos_launcher")
+
+exports_files(
+    ["Info.plist", "downloads.html", "downloads.js", "install.sh"],
+    visibility = ["//:__pkg__"],
+)
+
+binary(
+    name = "assemble",
+    srcs = ["assemble.rs", "installers.rs"],
+    crate_root = "assemble.rs",
+    deps = ["@crates//:embala-msi", "@crates//:embala-pkg", "@crates//:sha2"],
+)
+
+macos_launcher(
+    name = "macos_launcher",
+    src = "macos.m",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = ["//:__pkg__"],
+)

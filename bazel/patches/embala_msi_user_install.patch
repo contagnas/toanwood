@@ -1,0 +1,79 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -113,6 +113,8 @@
+     /// table, WiX `<Environment Name="PATH" Part="last" System="yes">`);
+     /// uninstall removes just that entry.
+     pub add_to_path: bool,
++    /// Register this URL scheme for the installed main executable.
++    pub url_scheme: Option<String>,
+ }
+ 
+ #[derive(Debug, thiserror::Error)]
+diff --git a/src/tables.rs b/src/tables.rs
+--- a/src/tables.rs
++++ b/src/tables.rs
+@@ -194,13 +194,13 @@
+             Value::Str("SourceDir".to_string()),
+         ],
+         vec![
+-            Value::Str("ProgramFiles64Folder".to_string()),
++            Value::Str("LocalAppDataFolder".to_string()),
+             Value::Str("TARGETDIR".to_string()),
+             Value::Str(".".to_string()),
+         ],
+         vec![
+             Value::Str("INSTALLDIR".to_string()),
+-            Value::Str("ProgramFiles64Folder".to_string()),
++            Value::Str("LocalAppDataFolder".to_string()),
+             Value::Str(format!(
+                 "{}|{}",
+                 short_name(1, &spec.display_name, true),
+@@ -338,6 +338,23 @@
+         Value::Str("ShortcutComponent".to_string()),
+     ]))?;
+ 
++    if let Some(scheme) = &spec.url_scheme {
++        let exe = staged.files.iter().find(|f| f.key == staged.shortcut_file_key).unwrap();
++        let key = format!("Software\\Classes\\{scheme}");
++        for (id, registry_key, name, value) in [
++            ("LaunchProtocolName", key.clone(), Value::Null, format!("URL:{}", spec.display_name)),
++            ("LaunchProtocolMarker", key.clone(), Value::Str("URL Protocol".into()), scheme.clone()),
++            ("LaunchProtocolCommand", format!("{key}\\shell\\open\\command"), Value::Null,
++                format!("\"[#{}]\" \"%1\"", exe.key)),
++        ] {
++            package.insert_rows(Insert::into("Registry").row(vec![
++                Value::Str(id.into()), Value::Int(HKCU),
++                Value::Str(registry_key), name, Value::Str(value),
++                Value::Str(exe.component.clone()),
++            ]))?;
++        }
++    }
++
+     // --- Property ------------------------------------------------------------
+     let mut property_rows = vec![
+         vec![
+@@ -363,11 +380,6 @@
+         vec![
+             Value::Str("UpgradeCode".to_string()),
+             Value::Str(guids::upgrade_code(&spec.identifier)),
+-        ],
+-        // Per-machine install (into Program Files).
+-        vec![
+-            Value::Str("ALLUSERS".to_string()),
+-            Value::Str("1".to_string()),
+         ],
+         // Add/Remove Programs metadata.
+         vec![
+diff --git a/src/summary.rs b/src/summary.rs
+--- a/src/summary.rs
++++ b/src/summary.rs
+@@ -29,7 +29,7 @@
+     summary.set_uuid(guids::package_uuid(&spec.identifier, &spec.version));
+     // Word Count bit 1 (2) = source files are compressed (in cabinets);
+     // bit 0 clear = long file names allowed.
+-    summary.set_word_count(2);
++    summary.set_word_count(2 | 8); // Compressed source, no elevation for per-user installs.
+     // Page Count = minimum Windows Installer version (2.00).
+     summary.set_page_count(200);
+     summary.set_creation_time(

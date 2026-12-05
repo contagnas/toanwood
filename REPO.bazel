@@ -1,0 +1,1 @@
+ignore_directories(["web/node_modules"])

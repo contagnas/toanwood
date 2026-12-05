@@ -1,0 +1,12 @@
+--- a/rust/platform/BUILD.bazel
++++ b/rust/platform/BUILD.bazel
+@@ -4,3 +4,9 @@
+ package(default_visibility = ["//visibility:public"])
+ 
+ declare_config_settings()
++
++# This project uses GNU Windows exclusively; OS/CPU constraints are identical.
++alias(
++    name = "x86_64-pc-windows-gnu",
++    actual = ":x86_64-pc-windows-msvc",
++)

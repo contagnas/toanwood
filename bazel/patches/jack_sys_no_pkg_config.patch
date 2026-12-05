@@ -1,0 +1,13 @@
+--- a/build.rs
++++ b/build.rs
+@@ -10,8 +10,5 @@
+ fn main() {
+     let out_dir = std::env::var_os("OUT_DIR").unwrap();
+-    let target_os = std::env::var("CARGO_CFG_TARGET_OS");
+-    let library_found = pkg_config::find_library("jack");
+-    if target_os.as_ref().map(|s| s.as_str()) == Ok("linux") {
+-        library_found.unwrap();
+-    }
++    // Bazel enables dynamic_loading. No headers, link library, or host
++    // pkg-config probe is needed: JACK is an optional runtime library.
+     let dest_path = std::path::Path::new(&out_dir).join("functions.rs");

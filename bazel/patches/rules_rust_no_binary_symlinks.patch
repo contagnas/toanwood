@@ -1,0 +1,27 @@
+diff --git a/cargo/private/BUILD.bazel b/cargo/private/BUILD.bazel
+--- a/cargo/private/BUILD.bazel
++++ b/cargo/private/BUILD.bazel
+@@ -20,6 +20,7 @@ copy_file(
+     name = "no_ar",
+     src = ":no_binary",
+     out = "no_ar.exe",
++    allow_symlink = True,
+     is_executable = True,
+ )
+ 
+@@ -27,6 +28,7 @@ copy_file(
+     name = "no_cc",
+     src = ":no_binary",
+     out = "no_cc.exe",
++    allow_symlink = True,
+     is_executable = True,
+ )
+ 
+@@ -34,6 +36,7 @@ copy_file(
+     name = "no_cxx",
+     src = ":no_binary",
+     out = "no_cxx.exe",
++    allow_symlink = True,
+     is_executable = True,
+ )
+ 

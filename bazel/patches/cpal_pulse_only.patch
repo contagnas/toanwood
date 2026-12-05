@@ -1,0 +1,102 @@
+diff --git a/src/host/mod.rs b/src/host/mod.rs
+--- a/src/host/mod.rs
++++ b/src/host/mod.rs
+@@ -15,11 +15,14 @@
+ #[cfg(target_os = "android")]
+ pub(crate) mod aaudio;
+ 
+-#[cfg(any(
+-    target_os = "linux",
+-    target_os = "dragonfly",
+-    target_os = "freebsd",
+-    target_os = "netbsd"
++#[cfg(all(
++    not(cpal_pulse_only),
++    any(
++        target_os = "linux",
++        target_os = "dragonfly",
++        target_os = "freebsd",
++        target_os = "netbsd"
++    )
+ ))]
+ pub(crate) mod alsa;
+ 
+@@ -86,20 +89,23 @@
+ #[cfg(feature = "custom")]
+ pub(crate) mod custom;
+ 
+-#[cfg(not(any(
+-    windows,
+-    target_os = "linux",
+-    target_os = "dragonfly",
+-    target_os = "freebsd",
+-    target_os = "netbsd",
+-    target_vendor = "apple",
+-    target_os = "android",
+-    all(
+-        target_arch = "wasm32",
+-        target_os = "unknown",
+-        feature = "wasm-bindgen"
+-    ),
+-)))]
++#[cfg(any(
++    cpal_pulse_only,
++    not(any(
++        windows,
++        target_os = "linux",
++        target_os = "dragonfly",
++        target_os = "freebsd",
++        target_os = "netbsd",
++        target_vendor = "apple",
++        target_os = "android",
++        all(
++            target_arch = "wasm32",
++            target_os = "unknown",
++            feature = "wasm-bindgen"
++        ),
++    ))
++))]
+ pub(crate) mod null;
+ 
+ #[cfg(any(
+diff --git a/src/platform/mod.rs b/src/platform/mod.rs
+--- a/src/platform/mod.rs
++++ b/src/platform/mod.rs
+@@ -816,7 +816,10 @@
+ mod platform_impl {
+     #[cfg(feature = "jack")]
+     use super::JackHost;
++    #[cfg(not(cpal_pulse_only))]
+     use crate::host::alsa::Host as AlsaHost;
++    #[cfg(cpal_pulse_only)]
++    use crate::host::null::Host as NullHost;
+     #[cfg(feature = "pipewire")]
+     use crate::host::pipewire::Host as PipeWireHost;
+     #[cfg(feature = "pulseaudio")]
+@@ -825,7 +828,8 @@
+         #[cfg(feature = "pipewire")] PipeWire => PipeWireHost,
+         #[cfg(feature = "pulseaudio")] PulseAudio => PulseAudioHost,
+         #[cfg(feature = "jack")] Jack "JACK" => JackHost,
+-        Alsa "ALSA" => AlsaHost,
++        #[cfg(not(cpal_pulse_only))] Alsa "ALSA" => AlsaHost,
++        #[cfg(cpal_pulse_only)] Null => NullHost,
+         #[cfg(feature = "custom")] Custom => super::CustomHost,
+     );
+ 
+@@ -843,9 +847,14 @@
+                 return host.into();
+             }
+         }
+-        AlsaHost::new()
++        #[cfg(not(cpal_pulse_only))]
++        return AlsaHost::new()
+             .expect("the default host should always be available")
+-            .into()
++            .into();
++        #[cfg(cpal_pulse_only)]
++        return NullHost::new()
++            .expect("the null host should always be available")
++            .into();
+     }
+ }
+ 

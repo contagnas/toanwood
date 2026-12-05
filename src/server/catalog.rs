@@ -1,0 +1,266 @@
+use super::{Target, json_body};
+use crate::tone3000::{
+    self, Architecture, BrowserFlow, BrowserPurpose, Client, Feed, LoginStore, User,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+};
+use tiny_http::{Method, Request};
+use toanwood::{
+    Result,
+    preset::{CaptureImport, CaptureSource, RigSlot},
+};
+
+type Connection = Option<(Client, User, Option<u64>)>;
+
+struct Pending {
+    result: mpsc::Receiver<Result<Connection>>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct State {
+    client: Option<Client>,
+    user: Option<User>,
+    selected_tone: Option<u64>,
+    pending: Option<Pending>,
+    error: Option<String>,
+}
+
+impl State {
+    fn poll(&mut self) {
+        let Some(pending) = &self.pending else { return };
+        match pending.result.try_recv() {
+            Ok(result) => {
+                self.pending = None;
+                match result {
+                    Ok(Some((client, user, tone))) => {
+                        self.client = Some(client);
+                        self.user = Some(user);
+                        self.selected_tone = tone;
+                        self.error = None;
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                self.error = Some("TONE3000 sign-in worker stopped".into());
+            }
+        }
+    }
+
+    fn launch(
+        &mut self,
+        action: impl FnOnce(&AtomicBool) -> Result<Connection> + Send + 'static,
+    ) -> Result<()> {
+        self.cancel();
+        let (tx, result) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        thread::Builder::new()
+            .name("toanwood-catalog".into())
+            .spawn(move || {
+                let result = action(&worker_cancel);
+                let _ = tx.send(result);
+            })?;
+        self.error = None;
+        self.selected_tone = None;
+        self.pending = Some(Pending { result, cancel });
+        Ok(())
+    }
+
+    fn cancel(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+pub struct Catalog {
+    key: String,
+    state: Mutex<State>,
+}
+
+#[derive(Deserialize)]
+struct Authorize {
+    slot: Option<usize>,
+    architecture: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Apply {
+    #[serde(flatten)]
+    pub target: Target,
+    tone: u64,
+    model: u64,
+}
+
+fn architecture(value: &str) -> Result<Architecture> {
+    match value {
+        "" | "2" => Ok(Architecture::A2),
+        "1" => Ok(Architecture::A1),
+        _ => Err("Unsupported NAM architecture".into()),
+    }
+}
+
+fn slot(index: usize) -> Result<RigSlot> {
+    super::SLOTS
+        .get(index)
+        .copied()
+        .ok_or_else(|| "Unknown rig slot".into())
+}
+
+impl Catalog {
+    pub fn new() -> Self {
+        let key = std::env::var("TOANWOOD_TONE3000_CLIENT_ID")
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+            .unwrap_or_else(|| tone3000::DEFAULT_CLIENT_ID.into());
+        let mut state = State::default();
+        if let Some(store) = LoginStore::find(&key) {
+            let key = key.clone();
+            let _ = state.launch(move |cancel| {
+                let Some(client) = Client::restore(key, store)? else {
+                    return Ok(None);
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let user = client.user()?;
+                Ok(Some((client, user, None)))
+            });
+        }
+        Self {
+            key,
+            state: Mutex::new(state),
+        }
+    }
+
+    fn client(&self) -> Result<Client> {
+        let mut state = self.state.lock().unwrap();
+        state.poll();
+        state
+            .client
+            .clone()
+            .ok_or_else(|| "Sign in to TONE3000 first.".into())
+    }
+
+    pub fn cancel(&self) {
+        self.state.lock().unwrap().cancel();
+    }
+
+    pub fn download(&self, apply: &Apply) -> Result<(CaptureImport, CaptureSource)> {
+        let client = self.client()?;
+        let tone = client.tone(apply.tone)?;
+        let model = client.model(apply.model)?;
+        if model.tone_id != tone.id || !tone.fits(apply.target.slot()?) {
+            return Err("That TONE3000 model does not fit the selected tone and slot.".into());
+        }
+        let source = tone.capture_source(&model);
+        Ok((client.download(&tone, &model)?, source))
+    }
+
+    pub fn api(
+        &self,
+        method: Method,
+        path: &str,
+        params: &HashMap<String, String>,
+        request: &mut Request,
+    ) -> Result<Value> {
+        let param = |name: &str| params.get(name).map(String::as_str).unwrap_or_default();
+        let page = || param("page").parse::<usize>().unwrap_or(1).clamp(1, 10000);
+        match (method, path) {
+            (Method::Get, "/catalog/session") => {
+                let mut state = self.state.lock().unwrap();
+                state.poll();
+                Ok(json!({
+                    "busy": state.pending.is_some(), "user": state.user, "tone_id": state.selected_tone,
+                    "error": state.error.as_ref().cloned().or_else(|| state.client.as_ref()?.login_error()),
+                }))
+            }
+            (Method::Post, "/catalog/authorize") => {
+                let auth: Authorize = json_body(request)?;
+                let purpose = match auth.slot {
+                    Some(index) => BrowserPurpose::SelectTone(
+                        slot(index)?,
+                        architecture(auth.architecture.as_deref().unwrap_or_default())?,
+                    ),
+                    None => BrowserPurpose::SignIn,
+                };
+                let flow = BrowserFlow::begin(&self.key, purpose)?;
+                let url = flow.url.clone();
+                let store = LoginStore::find(&self.key);
+                self.state.lock().unwrap().launch(move |cancel| {
+                    let Some((client, tone)) = flow.finish(cancel)? else {
+                        return Ok(None);
+                    };
+                    let user = client.user()?;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    if let Some(store) = store {
+                        client.remember(store);
+                    }
+                    Ok(Some((client, user, tone)))
+                })?;
+                Ok(json!({"url": url}))
+            }
+            (Method::Post, "/catalog/cancel") => {
+                self.cancel();
+                Ok(json!({}))
+            }
+            (Method::Post, "/catalog/signout") => {
+                let mut state = self.state.lock().unwrap();
+                state.poll();
+                state.cancel();
+                if let Some(client) = state.client.take() {
+                    client.forget()?;
+                }
+                if let Some(store) = LoginStore::find(&self.key) {
+                    store.forget()?;
+                }
+                *state = State::default();
+                Ok(json!({}))
+            }
+            (Method::Get, "/catalog/feed") => {
+                let feed = match param("feed") {
+                    "trending" => Feed::Trending,
+                    "latest" => Feed::Latest,
+                    "favorited" => Feed::Favorites,
+                    "created" => Feed::Created,
+                    "downloaded" => Feed::Downloaded,
+                    _ => return Err("Unknown catalog feed".into()),
+                };
+                Ok(serde_json::to_value(self.client()?.feed(
+                    feed,
+                    page(),
+                    slot(param("slot").parse()?)?,
+                )?)?)
+            }
+            (Method::Get, "/catalog/tone") => Ok(serde_json::to_value(
+                self.client()?.tone(param("id").parse()?)?,
+            )?),
+            (Method::Get, "/catalog/models") => {
+                let client = self.client()?;
+                let tone = client.tone(param("tone").parse()?)?;
+                Ok(serde_json::to_value(client.models(
+                    &tone,
+                    architecture(param("architecture"))?,
+                    page(),
+                )?)?)
+            }
+            _ => Err("Unknown catalog method or path".into()),
+        }
+    }
+}

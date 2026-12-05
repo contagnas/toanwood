@@ -1,0 +1,68 @@
+"""Assemble the web release and portable audio apps in one build graph."""
+
+def _platforms(names):
+    return {
+        name: {"//command_line_option:platforms": ["//bazel/platforms:" + name]}
+        for name in names
+    }
+
+def _desktop_impl(_settings, _attr):
+    return _platforms(["macos_x86_64", "macos_aarch64"])
+
+def _portable_impl(_settings, _attr):
+    return _platforms([
+        "linux_x86_64",
+        "linux_aarch64",
+        "linux_musl_x86_64",
+        "linux_musl_aarch64",
+        "windows_x86_64",
+    ])
+
+_desktop = transition(implementation = _desktop_impl, inputs = [], outputs = ["//command_line_option:platforms"])
+_portable = transition(implementation = _portable_impl, inputs = [], outputs = ["//command_line_option:platforms"])
+
+def _production_impl(ctx):
+    site = ctx.actions.declare_directory(ctx.label.name)
+    args = ctx.actions.args()
+    inputs = [ctx.file.web, ctx.file.plist, ctx.file.downloads, ctx.file.download_script, ctx.file.linux_script]
+    args.add(site.path)
+    args.add(ctx.file.web.path)
+    args.add(ctx.file.plist)
+    args.add(ctx.file.downloads)
+    args.add(ctx.file.download_script)
+    args.add(ctx.file.linux_script)
+    for name, app in sorted(ctx.split_attr.desktop.items() + ctx.split_attr.portable.items()):
+        exe = app[DefaultInfo].files_to_run.executable
+        inputs.append(exe)
+        args.add(name)
+        args.add(exe)
+        if name in ctx.split_attr.mac_launcher:
+            launcher = ctx.split_attr.mac_launcher[name][DefaultInfo].files_to_run.executable
+            inputs.append(launcher)
+            args.add(launcher)
+    ctx.actions.run(
+        executable = ctx.executable._assemble,
+        inputs = inputs,
+        outputs = [site],
+        arguments = [args],
+        mnemonic = "ToanWoodProduction",
+    )
+    return [DefaultInfo(files = depset([site]))]
+
+production_release = rule(
+    implementation = _production_impl,
+    attrs = {
+        "desktop": attr.label(cfg = _desktop, mandatory = True),
+        "portable": attr.label(cfg = _portable, mandatory = True),
+        "mac_launcher": attr.label(cfg = _desktop, mandatory = True),
+        "web": attr.label(mandatory = True, allow_single_file = True),
+        "plist": attr.label(mandatory = True, allow_single_file = True),
+        "downloads": attr.label(mandatory = True, allow_single_file = True),
+        "download_script": attr.label(mandatory = True, allow_single_file = True),
+        "linux_script": attr.label(mandatory = True, allow_single_file = True),
+        "_assemble": attr.label(executable = True, cfg = "exec", default = "//packaging:assemble"),
+        "_allowlist_function_transition": attr.label(
+            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
+        ),
+    },
+)

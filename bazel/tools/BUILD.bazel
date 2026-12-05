@@ -1,0 +1,19 @@
+load("//bazel/rules:rust.bzl", "binary")
+load("//bazel/rules:exec_tool.bzl", "exec_tool")
+
+binary(
+    name = "alsa_interface_source",
+    srcs = ["alsa_interface_source.rs"],
+    crate_root = "alsa_interface_source.rs",
+    visibility = ["//visibility:public"],
+)
+
+binary(
+    name = "zig_dlltool_native",
+    srcs = ["zig_dlltool.rs"],
+    crate_root = "zig_dlltool.rs",
+    compile_data = ["@zig_sdk//:zig"],
+    rustc_env = {"ZIG_PATH": "$(rootpath @zig_sdk//:zig)"},
+)
+exec_tool(name = "zig_dlltool", tool = ":zig_dlltool_native", visibility = ["//visibility:public"])
+alias(name = "zig_executable", actual = "@zig_sdk//:zig", visibility = ["//visibility:public"])

@@ -1,0 +1,357 @@
+use crate::{
+    BLOCK, Result,
+    effects::{Buffer, Effect, db, time::DelayLine},
+    preset::{Library, SignalGraph},
+};
+use std::collections::HashMap;
+
+struct Incoming {
+    source: usize,
+    gain: [f32; 2],
+    delay: Option<([DelayLine; 2], f32)>,
+}
+struct Stage {
+    effect: Effect,
+    incoming: Vec<Incoming>,
+    output: Buffer,
+}
+pub struct Graph {
+    stages: Vec<Stage>,
+    order: Vec<usize>,
+    input: usize,
+    output: usize,
+    mono_input: bool,
+}
+impl Graph {
+    pub fn new(graph: &SignalGraph, library: &Library) -> Result<Self> {
+        Self::build(graph, library, false)
+    }
+
+    /// Build for a single input channel. `process` reads the first input channel
+    /// and emits stereo output through the same graph as `new`.
+    pub fn new_mono_input(graph: &SignalGraph, library: &Library) -> Result<Self> {
+        Self::build(graph, library, true)
+    }
+
+    fn build(graph: &SignalGraph, library: &Library, mono_input: bool) -> Result<Self> {
+        if graph.nodes.len() > 256 || graph.edges.len() > 1024 {
+            return Err("graph is too large".into());
+        }
+        let mut ids = HashMap::new();
+        for (i, node) in graph.nodes.iter().enumerate() {
+            if ids.insert(node.id.as_str(), i).is_some() {
+                return Err(format!("duplicate node {}", node.id).into());
+            }
+        }
+        let input = *ids.get("__input__").ok_or("graph is missing __input__")?;
+        let output = *ids.get("__output__").ok_or("graph is missing __output__")?;
+        let mut routes = Vec::new();
+        for (i, node) in graph.nodes.iter().enumerate() {
+            let mut incoming = Vec::new();
+            for edge in graph.edges.iter().filter(|e| e.to == node.id) {
+                let source = *ids
+                    .get(edge.from.as_str())
+                    .ok_or_else(|| format!("edge has unknown source {}", edge.from))?;
+                if !edge.gain.is_finite() || edge.gain.abs() > 16.0 {
+                    return Err("invalid edge gain".into());
+                }
+                let mixer = node.kind == "mixer";
+                let mut gain = [edge.gain; 2];
+                let mut delay = None;
+                if mixer {
+                    let port = edge.to_port;
+                    if port > 15 {
+                        return Err("mixer input port exceeds 15".into());
+                    }
+                    let level = if node.p(&format!("mute_{port}"), 0.0) > 0.5 {
+                        0.0
+                    } else {
+                        db(node.p(&format!("level_{port}"), 0.0) + node.p("masterLevel", 0.0))
+                    };
+                    let pan = node.p(&format!("pan_{port}"), 0.0).clamp(-1.0, 1.0);
+                    let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
+                    gain = [
+                        edge.gain * level * angle.cos(),
+                        edge.gain * level * angle.sin(),
+                    ];
+                    let samples = node.p(&format!("delay_{port}"), 0.0).clamp(0.0, 1000.0) * 48.0;
+                    if samples >= 1.0 {
+                        delay = Some((
+                            std::array::from_fn(|_| DelayLine::new(samples.ceil() as usize + 3)),
+                            samples,
+                        ));
+                    }
+                }
+                incoming.push(Incoming {
+                    source,
+                    gain,
+                    delay,
+                });
+            }
+            if i == input && !incoming.is_empty() {
+                return Err("input node cannot have incoming edges".into());
+            }
+            routes.push(incoming);
+        }
+        for edge in &graph.edges {
+            if !ids.contains_key(edge.to.as_str()) {
+                return Err(format!("edge has unknown destination {}", edge.to).into());
+            }
+        }
+        let mut order = Vec::new();
+        let mut placed = vec![false; routes.len()];
+        while order.len() < routes.len() {
+            let mut progress = false;
+            for (i, incoming) in routes.iter().enumerate() {
+                if !placed[i] && incoming.iter().all(|e| placed[e.source]) {
+                    placed[i] = true;
+                    order.push(i);
+                    progress = true;
+                }
+            }
+            if !progress {
+                return Err("preset graph contains a cycle".into());
+            }
+        }
+
+        // Decide before processing starts. Stateful models need both histories
+        // after any stage that can make the channels differ.
+        let mut mono_outputs = vec![false; routes.len()];
+        let mut stages: Vec<Option<Stage>> = (0..routes.len()).map(|_| None).collect();
+        for &index in &order {
+            let incoming = std::mem::take(&mut routes[index]);
+            let mono = mono_input
+                && incoming.iter().all(|edge| {
+                    mono_outputs[edge.source] && edge.gain[0].to_bits() == edge.gain[1].to_bits()
+                });
+            let node = &graph.nodes[index];
+            let effect = Effect::with_input(node, library, mono)
+                .map_err(|e| format!("{}: {e}", node.label))?;
+            mono_outputs[index] = mono && effect.preserves_mono();
+            stages[index] = Some(Stage {
+                effect,
+                incoming,
+                output: [[0.0; 2]; BLOCK],
+            });
+        }
+        Ok(Self {
+            stages: stages.into_iter().map(Option::unwrap).collect(),
+            order,
+            input,
+            output,
+            mono_input,
+        })
+    }
+    pub fn process(&mut self, input: &Buffer, output: &mut Buffer) {
+        let input = if self.mono_input {
+            input.map(|frame| [frame[0]; 2])
+        } else {
+            *input
+        };
+        self.process_block(input, output);
+    }
+
+    pub fn process_mono(&mut self, input: &[f32; BLOCK], output: &mut Buffer) {
+        self.process_block(input.map(|sample| [sample; 2]), output);
+    }
+
+    fn process_block(&mut self, input: Buffer, output: &mut Buffer) {
+        for &index in &self.order {
+            let mut buffer = if index == self.input {
+                input
+            } else {
+                [[0.0; 2]; BLOCK]
+            };
+            // Incoming state and source outputs are disjoint by DAG construction.
+            for edge_index in 0..self.stages[index].incoming.len() {
+                let source = self.stages[index].incoming[edge_index].source;
+                let samples = self.stages[source].output;
+                let edge = &mut self.stages[index].incoming[edge_index];
+                for i in 0..BLOCK {
+                    for ch in 0..2 {
+                        let x = if let Some((lines, delay)) = &mut edge.delay {
+                            let x = lines[ch].read(*delay);
+                            lines[ch].push(samples[i][ch]);
+                            x
+                        } else {
+                            samples[i][ch]
+                        };
+                        buffer[i][ch] += x * edge.gain[ch];
+                    }
+                }
+            }
+            self.stages[index].effect.process(&mut buffer);
+            self.stages[index].output = buffer;
+        }
+        *output = self.stages[self.output].output;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn starter_rigs_produce_usable_levels_without_allocating() {
+        let library = Library::factory().unwrap();
+        for preset in &library.presets {
+            let mut graph = Graph::new(&preset.graph, &library).unwrap();
+            let mut output = [[0.0; 2]; BLOCK];
+            let mut peak = 0.0_f32;
+            for block in 0..64 {
+                let input = std::array::from_fn(|i| {
+                    let t = (block * BLOCK + i) as f32 / crate::SAMPLE_RATE as f32;
+                    let x = (t * 110.0 * std::f32::consts::TAU).sin() * 0.1;
+                    [x, x]
+                });
+                assert_eq!(
+                    crate::allocation_test::measure(|| graph.process(&input, &mut output)),
+                    0
+                );
+                assert!(
+                    output.iter().flatten().all(|x| x.is_finite()),
+                    "{}",
+                    preset.name
+                );
+                peak = peak.max(output.iter().flatten().map(|x| x.abs()).fold(0.0, f32::max));
+            }
+            assert!((0.03..0.98).contains(&peak), "{} peak {peak}", preset.name);
+        }
+    }
+
+    #[test]
+    fn mono_input_shares_nams_until_the_signal_can_become_stereo() {
+        use crate::preset::{Edge, IrImport, IrKind, NamImport, NamKind, RigSlot};
+        use std::io::Cursor;
+
+        let mut library = Library::factory().unwrap();
+        let preset = library.find("Clean").unwrap();
+        let weights = &include_bytes!("../tests/data/test-model.nam")[..];
+        for (slot, kind) in [
+            (RigSlot::Pedal, NamKind::Pedal),
+            (RigSlot::Amp, NamKind::Head),
+        ] {
+            let mut model = NamImport::read(slot.label(), String::new(), weights).unwrap();
+            model.kind = kind;
+            library.set_nam(preset, 0, slot, model).unwrap();
+        }
+        let mut wav = Cursor::new(Vec::new());
+        {
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: crate::SAMPLE_RATE,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut writer = hound::WavWriter::new(&mut wav, spec).unwrap();
+            for sample in [0.5_f32, 0.1, 0.1, 0.3] {
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        let cabinet =
+            IrImport::read("Stereo cab", IrKind::Cabinet, wav.get_ref().as_slice()).unwrap();
+        library.set_ir(preset, 0, cabinet).unwrap();
+
+        let mut signal = library.graph(preset, 0).unwrap().clone();
+        for panned in [false, true] {
+            if panned {
+                let amp = signal
+                    .nodes
+                    .iter()
+                    .find(|node| node.rig_slot() == Some(RigSlot::Amp))
+                    .unwrap();
+                for edge in signal.edges.iter_mut().filter(|edge| edge.to == amp.id) {
+                    edge.to = "pan".into();
+                }
+                signal.edges.push(Edge {
+                    from: "pan".into(),
+                    to: amp.id.clone(),
+                    from_port: 0,
+                    to_port: 0,
+                    gain: 1.0,
+                });
+                signal.nodes.push(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "pan", "type": "mixer", "params": {"pan_0": 0.6},
+                    }))
+                    .unwrap(),
+                );
+            }
+
+            let mut reference = Graph::new(&signal, &library).unwrap();
+            let mut mono = Graph::new_mono_input(&signal, &library).unwrap();
+            let model_counts = |graph: &Graph| {
+                graph
+                    .stages
+                    .iter()
+                    .filter_map(|stage| match &stage.effect {
+                        Effect::Neural(nam) => Some(nam.model_count()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(model_counts(&reference), [2, 2]);
+            assert_eq!(model_counts(&mono), [1, if panned { 2 } else { 1 }]);
+            let mut stereo_output = false;
+            let mut expected = [[0.0; 2]; BLOCK];
+            let mut actual = [[0.0; 2]; BLOCK];
+            for block in 0..32 {
+                let input =
+                    std::array::from_fn(|i| ((block * BLOCK + i) as f32 * 0.031).sin() * 0.2);
+                reference.process(&input.map(|sample| [sample; 2]), &mut expected);
+                assert_eq!(
+                    crate::allocation_test::measure(|| mono.process_mono(&input, &mut actual)),
+                    0
+                );
+                assert_eq!(actual, expected);
+                stereo_output |= actual
+                    .iter()
+                    .any(|frame| (frame[0] - frame[1]).abs() > 1e-5);
+            }
+            assert!(stereo_output);
+        }
+    }
+
+    #[test]
+    fn cycles_are_rejected() {
+        let library = Library::factory().unwrap();
+        let mut graph = library.presets[0].graph.clone();
+        graph.edges.push(crate::preset::Edge {
+            from: "__output__".into(),
+            to: "__input__".into(),
+            from_port: 0,
+            to_port: 0,
+            gain: 1.0,
+        });
+        assert!(Graph::new(&graph, &library).is_err());
+    }
+
+    #[test]
+    fn parallel_routes_obey_gains_pan_and_disabled_nodes() {
+        let library = Library::factory().unwrap();
+        let graph: SignalGraph = serde_json::from_value(serde_json::json!({
+            "nodes":[
+                {"id":"__output__","type":"output","params":{"gainDb":-6.0206}},
+                {"id":"mix","type":"mixer","params":{"pan_0":-1,"pan_1":1}},
+                {"id":"right","type":"gain","enabled":false,"params":{"gainDb":60}},
+                {"id":"left","type":"gain","params":{"gainDb":6.0206}},
+                {"id":"__input__","type":"input"}
+            ],
+            "edges":[
+                {"from":"__input__","to":"left"},
+                {"from":"__input__","to":"right","gain":0.25},
+                {"from":"left","to":"mix"},
+                {"from":"right","to":"mix","toPort":1},
+                {"from":"mix","to":"__output__"}
+            ]
+        }))
+        .unwrap();
+        let mut graph = Graph::new(&graph, &library).unwrap();
+        let mut output = [[0.0; 2]; BLOCK];
+        graph.process(&[[1.0; 2]; BLOCK], &mut output);
+        for frame in output {
+            assert!((frame[0] - 1.0).abs() < 1e-5);
+            assert!((frame[1] - 0.125).abs() < 1e-5);
+        }
+    }
+}

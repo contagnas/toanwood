@@ -1,0 +1,7 @@
+/bazel-*
+/user.bazelrc
+/.nix.bazelrc
+*.log
+
+/web/node_modules/
+/web/dist/

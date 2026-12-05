@@ -1,0 +1,54 @@
+load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
+load("@npm//:defs.bzl", "npm_link_all_packages")
+load(":bundle.bzl", "react_bundle")
+load(":wasm.bzl", "browser_wasm", "shared_dist")
+
+exports_files(["dsp.rs"], visibility = ["//:__pkg__"])
+
+npm_link_all_packages(name = "node_modules")
+
+react_bundle(
+    name = "app",
+    srcs = [
+        "browser.js",
+        "catalog.jsx",
+        "inputs.js",
+        "local-server.js",
+        "storage.js",
+        "store.js",
+        "tone3000.js",
+    ],
+    entry_point = "main.jsx",
+    deps = [
+        ":node_modules/react",
+        ":node_modules/react-dom",
+    ],
+)
+
+browser_wasm(
+    name = "wasm",
+    dsp = "//:browser_dsp",
+)
+
+copy_to_directory(
+    name = "dist",
+    srcs = [
+        "index.html",
+        "style.css",
+        "tone3000-callback.html",
+        "worklet.js",
+        ":app",
+        ":wasm",
+        "//:LICENSE",
+        "//:THIRD_PARTY_NOTICES.md",
+        "//:assets/tone3000-logo.png",
+    ],
+    root_paths = [".", "assets"],
+    visibility = ["//visibility:public"],
+)
+
+shared_dist(
+    name = "shared_dist",
+    dist = ":dist",
+    visibility = ["//:__pkg__"],
+)

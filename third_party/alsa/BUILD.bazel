@@ -1,0 +1,30 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_import")
+load("//bazel/rules:link_interface.bzl", "link_interface")
+
+# CPAL uses alsa-sys's pregenerated ABI bindings. Link against a hermetic ELF
+# interface, never a host-discovered libasound. The real implementation is a
+# runtime OS library (provided by the Nix shell on Linux).
+genrule(
+    name = "interface_source",
+    srcs = ["@crates//:alsa_bindings"],
+    outs = ["asound_interface.c"],
+    tools = ["//bazel/tools:alsa_interface_source"],
+    cmd = "$(location //bazel/tools:alsa_interface_source) $(location @crates//:alsa_bindings) $@",
+)
+
+cc_binary(
+    name = "libasound.so.2",
+    srcs = [":asound_interface.c"],
+    linkshared = True,
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+link_interface(name = "libasound", src = ":libasound.so.2")
+
+cc_import(
+    name = "asound",
+    interface_library = ":libasound",
+    system_provided = True,
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+)

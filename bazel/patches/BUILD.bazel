@@ -1,0 +1,10 @@
+exports_files([
+    "cpal_pulse_only.patch",
+    "embala_msi_user_install.patch",
+    "jack_sys_no_pkg_config.patch",
+    "rules_rust_linux_libc.patch",
+    "rules_rust_no_binary_symlinks.patch",
+    "rules_rust_windows_gnu.patch",
+    "rules_rust_zig_macos.patch",
+    "zig_windows_import_archives.patch",
+])

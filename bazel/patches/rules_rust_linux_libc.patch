@@ -1,0 +1,54 @@
+diff --git a/rust/platform/BUILD.bazel b/rust/platform/BUILD.bazel
+--- a/rust/platform/BUILD.bazel
++++ b/rust/platform/BUILD.bazel
+@@ -10,6 +10,15 @@
+     name = "x86_64-pc-windows-gnu",
+     actual = ":x86_64-pc-windows-msvc",
+ )
++
++# Keep GNU and musl Linux configurations distinct.
++constraint_setting(
++    name = "linux_libc",
++    default_constraint_value = ":glibc",
++)
++
++constraint_value(name = "glibc", constraint_setting = ":linux_libc")
++constraint_value(name = "musl", constraint_setting = ":linux_libc")
+ 
+ # WASI Preview version constraint settings
+ constraint_setting(
+diff --git a/rust/platform/triple_mappings.bzl b/rust/platform/triple_mappings.bzl
+--- a/rust/platform/triple_mappings.bzl
++++ b/rust/platform/triple_mappings.bzl
+@@ -48,6 +48,7 @@
+     "aarch64-linux-android": _support(std = True, host_tools = False),
+     "aarch64-pc-windows-msvc": _support(std = True, host_tools = True),
+     "aarch64-unknown-fuchsia": _support(std = True, host_tools = False),
++    "aarch64-unknown-linux-musl": _support(std = True, host_tools = False),
+     "aarch64-unknown-uefi": _support(std = True, host_tools = False),
+     "arm-unknown-linux-gnueabi": _support(std = True, host_tools = True),
+     "arm-unknown-linux-musleabi": _support(std = True, host_tools = True),
+@@ -73,6 +74,7 @@
+     "x86_64-apple-ios-macabi": _support(std = True, host_tools = False),
+     "x86_64-linux-android": _support(std = True, host_tools = False),
+     "x86_64-unknown-freebsd": _support(std = True, host_tools = True),
+     "x86_64-unknown-fuchsia": _support(std = True, host_tools = False),
++    "x86_64-unknown-linux-musl": _support(std = True, host_tools = False),
+     "x86_64-unknown-none": _support(std = True, host_tools = False),
+     "x86_64-unknown-uefi": _support(std = True, host_tools = False),
+@@ -351,10 +353,11 @@
+ 
+     all_abi_constraints = []
+ 
+-    # add constraints for MUSL static compilation and linking
+-    # to separate the MUSL from the non-MUSL toolchain on x86_64
+-    # if abi == "musl" and system == "linux" and arch == "x86_64":
+-    # all_abi_constraints.append("//rust/platform/constraints:musl_on")
++    if system == "linux" and arch in ["x86_64", "aarch64"]:
++        if abi == "musl":
++            all_abi_constraints.append(str(Label("//rust/platform:musl")))
++        elif abi == "gnu":
++            all_abi_constraints.append(str(Label("//rust/platform:glibc")))
+ 
+     # add constraints for iOS + watchOS simulator and device triples
+     if system in ["ios", "watchos"]:

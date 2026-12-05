@@ -1,0 +1,137 @@
+load("//bazel/rules:rust.bzl", "binary", "library", "test")
+load("//packaging:production.bzl", "production_release")
+load("@rules_rust//rust:defs.bzl", "rust_shared_library", "rustfmt_test")
+
+config_setting(name = "linux", constraint_values = ["@platforms//os:linux"])
+config_setting(name = "macos", constraint_values = ["@platforms//os:macos"])
+config_setting(name = "windows", constraint_values = ["@platforms//os:windows"])
+config_setting(name = "wasm", constraint_values = ["@platforms//cpu:wasm32"])
+config_setting(name = "linux_musl", constraint_values = ["@platforms//os:linux", "@rules_rust//rust/platform:musl"])
+platform(name = "browser_platform", constraint_values = ["@platforms//cpu:wasm32", "@platforms//os:none"])
+
+exports_files(
+    ["LICENSE", "THIRD_PARTY_NOTICES.md", "assets/tone3000-logo.png"],
+    visibility = ["//web:__pkg__"],
+)
+
+APPLE_ENV = select({":macos": ["@apple_sdk//:rust.env"], "//conditions:default": []})
+APPLE_FLAGS = select({":macos": ["-C", "strip=debuginfo"], "//conditions:default": []})
+APPLE_LINK = select({":macos": ["@apple_sdk//:link"], "//conditions:default": []})
+WINDOWS_LINK = select({":windows": ["@rust_mingw//:runtime"], "//conditions:default": []})
+WINDOWS_TOOLS = select({":windows": ["//bazel/tools:zig_dlltool", "//bazel/tools:zig_executable"], "//conditions:default": []})
+WINDOWS_FLAGS = select({":windows": ["-C", "dlltool=$(execpath //bazel/tools:zig_dlltool)"], "//conditions:default": []})
+
+library(
+    name = "engine",
+    crate_name = "toanwood",
+    srcs = glob(["src/**/*.rs"], exclude = ["src/main.rs", "src/server.rs", "src/server/**", "src/workspace.rs", "src/session.rs", "src/settings.rs", "src/tone3000.rs", "src/launcher.rs"]),
+    crate_root = "src/lib.rs",
+    compile_data = glob(["tests/data/*"]),
+    deps = [
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:nam-rs",
+        "@crates//:rustfft",
+        "@crates//:hound",
+        "@crates//:zip",
+    ] + APPLE_LINK + select({
+        ":wasm": [],
+        ":linux_musl": ["@crates//:cpal_pulse", "@crates//:ringbuf"],
+        "//conditions:default": ["@crates//:cpal", "@crates//:ringbuf"],
+    }),
+    rustc_flags = ["-C", "opt-level=3"],
+)
+
+rust_shared_library(
+    name = "browser_dsp",
+    srcs = ["//web:dsp.rs"],
+    crate_root = "//web:dsp.rs",
+    deps = [":engine"],
+    edition = "2024",
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+    visibility = ["//web:__pkg__"],
+)
+
+APP_SRCS = [
+    "src/launcher.rs",
+    "src/main.rs",
+    "src/server.rs",
+    "src/server/catalog.rs",
+    "src/session.rs",
+    "src/settings.rs",
+    "src/tone3000.rs",
+    "src/workspace.rs",
+]
+APP_DATA = ["//web:shared_dist", "src/server/pair.html", "tests/data/test-model.nam"] + WINDOWS_TOOLS
+APP_ENV = {"TOANWOOD_WEB_ROOT": "$(execpath //web:shared_dist)"}
+APP_DEPS = [
+    ":engine",
+    "@crates//:base64",
+    "@crates//:directories",
+    "@crates//:ctrlc",
+    "@crates//:getrandom",
+    "@crates//:tiny_http",
+    "@crates//:webbrowser",
+    "@crates//:serde",
+    "@crates//:serde_json",
+    "@crates//:sha2",
+    "@crates//:ureq",
+    "@crates//:url",
+] + APPLE_LINK + WINDOWS_LINK
+
+binary(
+    name = "toanwood",
+    srcs = APP_SRCS,
+    crate_root = "src/main.rs",
+    compile_data = APP_DATA,
+    rustc_env = APP_ENV,
+    rustc_env_files = APPLE_ENV,
+    rustc_flags = APPLE_FLAGS + WINDOWS_FLAGS,
+    deps = APP_DEPS,
+    visibility = ["//visibility:public"],
+)
+
+binary(
+    name = "toanwood_portable",
+    srcs = APP_SRCS,
+    crate_root = "src/main.rs",
+    compile_data = APP_DATA,
+    rustc_env = APP_ENV,
+    rustc_flags = ["--cfg=toanwood_portable"] + WINDOWS_FLAGS,
+    deps = APP_DEPS,
+    tags = ["manual"],
+    target_compatible_with = select({
+        ":linux": [],
+        ":windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+production_release(
+    name = "production",
+    desktop = ":toanwood",
+    portable = ":toanwood_portable",
+    mac_launcher = "//packaging:macos_launcher",
+    web = "//web:shared_dist",
+    plist = "//packaging:Info.plist",
+    downloads = "//packaging:downloads.html",
+    download_script = "//packaging:downloads.js",
+    linux_script = "//packaging:install.sh",
+    tags = ["manual"],
+)
+
+test(name = "engine_test", crate = ":engine", size = "small")
+test(name = "control_test", crate = ":toanwood", size = "small")
+test(
+    name = "audio_smoke",
+    srcs = ["tests/audio_smoke.rs"],
+    crate_root = "tests/audio_smoke.rs",
+    deps = [":engine"],
+    compile_data = WINDOWS_TOOLS,
+    rustc_env_files = APPLE_ENV,
+    rustc_flags = WINDOWS_FLAGS,
+    tags = ["manual", "requires-audio"],
+    size = "small",
+)
+rustfmt_test(name = "format_test", targets = [":engine", ":toanwood"], size = "small")
+alias(name = "format", actual = "@rules_rust//tools/upstream_wrapper:rustfmt")

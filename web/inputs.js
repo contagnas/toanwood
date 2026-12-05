@@ -1,0 +1,193 @@
+const SAMPLE_RATE = 48000;
+const captureSettings = {
+  channelCount: { ideal: 2 }, sampleRate: { ideal: SAMPLE_RATE },
+  echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+};
+
+export async function openInput(context, deviceId, latency) {
+  const constraints = { ...captureSettings };
+  if (deviceId) constraints.deviceId = { exact: deviceId };
+  if (latency !== undefined) constraints.latency = { ideal: latency };
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: constraints, video: false });
+  try {
+    const track = stream.getAudioTracks()[0];
+    if (track?.readyState !== "live") throw new Error("The selected device supplied no active audio track.");
+    const count = Math.min(32, Math.max(1, track.getSettings().channelCount ?? 1));
+    const source = context.createMediaStreamSource(stream);
+    const splitter = context.createChannelSplitter(count);
+    source.connect(splitter);
+    const analysers = Array.from({ length: count }, (_, channel) => {
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 4096;
+      splitter.connect(analyser, channel);
+      return analyser;
+    });
+    return { stream, track, count, source, splitter, analysers };
+  } catch (error) {
+    stream.getTracks().forEach(track => track.stop());
+    throw error;
+  }
+}
+
+export function releaseInput(input) {
+  if (!input) return;
+  input.source.disconnect();
+  input.splitter.disconnect();
+  input.stream.getTracks().forEach(track => track.stop());
+}
+
+export function createInputMeters({ refreshDevices, publish, selected }) {
+  let devices = [];
+  let defaultAlias;
+  let active;
+  let scan;
+  let timer;
+  const channelCounts = new Map();
+  const samples = new Float32Array(4096);
+
+  function key(id) {
+    return id || defaultAlias || "";
+  }
+
+  function inputFor(id) {
+    const deviceId = key(id);
+    const input = active && deviceId === key(active.id) ? active.input : scan?.probes.get(deviceId);
+    return input?.track.readyState === "live" ? input : undefined;
+  }
+
+  function meterLevel(analyser) {
+    if (!analyser) return 0;
+    analyser.getFloatTimeDomainData(samples);
+    let peak = 0;
+    for (const value of samples) peak = Math.max(peak, Math.abs(value));
+    return peak > 0 ? Math.max(0, Math.min(1, 1 + 20 * Math.log10(peak) / 60)) : 0;
+  }
+
+  function draw() {
+    const selection = selected();
+    const items = [{ id: "", label: "System default" }, ...devices];
+    if (selection.input && !items.some(device => device.id === selection.input)) {
+      items.push({ id: selection.input, label: "Saved input" });
+    }
+    const levels = new Map();
+    publish(items.map(({ id, label }) => {
+      const input = inputFor(id);
+      if (input && !levels.has(input)) levels.set(input, input.analysers.map(meterLevel));
+      const count = input?.count ?? channelCounts.get(key(id))
+        ?? (id === selection.input ? selection.channel + 1 : 1);
+      return {
+        id, label, count, levels: levels.get(input) ?? [],
+        unavailable: !input && Boolean(scan?.failed.has(key(id))),
+      };
+    }));
+  }
+
+  function updateMetering() {
+    if ((active || scan) && timer === undefined) timer = setInterval(draw, 55);
+    if (!active && !scan && timer !== undefined) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+    draw();
+  }
+
+  async function probe(current, id, failedIsFatal = false) {
+    if (scan !== current || current.pending.has(id) || inputFor(id)) return;
+    current.pending.add(id);
+    try {
+      const input = await openInput(current.context, id);
+      if (scan !== current || active && key(active.id) === id) {
+        releaseInput(input);
+        return;
+      }
+      current.probes.set(id, input);
+      channelCounts.set(id, input.count);
+      input.track.addEventListener("ended", () => {
+        if (scan !== current) return;
+        current.probes.delete(id);
+        current.failed.add(id);
+        releaseInput(input);
+        draw();
+      });
+    } catch (error) {
+      if (failedIsFatal) throw error;
+      current.failed.add(id);
+    } finally {
+      current.pending.delete(id);
+      if (scan === current) draw();
+    }
+  }
+
+  function updateProbes() {
+    if (!scan?.ready) return;
+    const current = scan;
+    const wanted = new Set([key(""), ...devices.map(device => device.id)]);
+    for (const [id, input] of current.probes) {
+      if (!wanted.has(id) || active && key(active.id) === id) {
+        current.probes.delete(id);
+        releaseInput(input);
+      }
+    }
+    for (const id of wanted) {
+      if (!current.failed.has(id)) probe(current, id);
+    }
+  }
+
+  function setDevices(all) {
+    const inputs = all.filter(device => device.kind === "audioinput" && device.deviceId);
+    const fallback = inputs.find(device => device.deviceId === "default");
+    defaultAlias = fallback?.groupId
+      ? inputs.find(device => device.deviceId !== "default" && device.groupId === fallback.groupId
+          && fallback.label.endsWith(device.label))?.deviceId
+      : undefined;
+    devices = inputs.filter(device => device.deviceId !== "default")
+      .map((device, index) => ({ id: device.deviceId, label: device.label || `Input ${index + 1}` }));
+    updateProbes();
+    draw();
+  }
+
+  function setPlayback(id, input) {
+    active = input ? { id, input } : undefined;
+    if (input) channelCounts.set(key(id), input.count);
+    updateProbes();
+    draw();
+    updateMetering();
+  }
+
+  function stopScan() {
+    const current = scan;
+    if (!current) return;
+    scan = undefined;
+    for (const input of current.probes.values()) releaseInput(input);
+    current.context.close().catch(() => {});
+    draw();
+    updateMetering();
+  }
+
+  async function startScan() {
+    if (scan || !navigator.mediaDevices?.getUserMedia || typeof AudioContext === "undefined") return;
+    let current;
+    try {
+      const context = new AudioContext({ sinkId: { type: "none" } });
+      current = { context, probes: new Map(), failed: new Set(), pending: new Set() };
+      scan = current;
+      resume();
+      if (!active && !devices.length) await probe(current, "", true);
+      if (scan !== current) return;
+      await refreshDevices();
+      if (scan !== current) return;
+      current.ready = true;
+      updateProbes();
+      updateMetering();
+    } catch {
+      if (scan === current) stopScan();
+    }
+  }
+
+  function resume() {
+    if (scan?.context.state === "suspended") scan.context.resume().catch(() => {});
+  }
+
+  draw();
+  return { setDevices, setPlayback, startScan, stopScan, resume, draw };
+}

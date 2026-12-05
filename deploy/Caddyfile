@@ -1,0 +1,14 @@
+toanwood.com {
+	root * /srv/toanwood/current
+	encode zstd gzip
+	header /install.sh Content-Type "text/plain; charset=utf-8"
+	header {
+		Cache-Control "no-cache"
+		X-Content-Type-Options "nosniff"
+	}
+	file_server
+}
+
+www.toanwood.com {
+	redir https://toanwood.com{uri} 308
+}

@@ -1,0 +1,5 @@
+load("@rules_cc//cc:defs.bzl", "cc_import", "cc_library")
+package(default_visibility = ["//visibility:public"])
+cc_import(name = "msvcrt", static_library = "lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained/libmsvcrt.a")
+cc_import(name = "pthread", static_library = "lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained/libpthread.a")
+cc_library(name = "runtime", deps = [":msvcrt", ":pthread"])

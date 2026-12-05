@@ -1,0 +1,32 @@
+{
+  "description": "Untuned initial electric-DI baseline; 24 scored display ticks per two-second clip. Augmented/half-diminished excluded from supported totals, never credited for rejection.",
+  "date": "2026-11-19",
+  "fixture_sha256": "4374576c47fee4795ff5d95263f255887a0f45c1d8bfd12a1a2235af079ac0b0",
+  "analysis_sha256": {
+    "chord.rs": "1812c8f86639dcd713be9f1e94cd1af5ed9b758e3219688dc044dca7c2695edf",
+    "mod.rs": "fa7b5c7a679936cea75163797bc6d0a4f5f295ddae7a30be2a0cd7b51bed9744",
+    "pitch.rs": "7e83dfe06ef87900bf8933beaae3422fd8426752f3ce751208dca6bc6c8d86ef"
+  },
+  "players": {
+    "P1": {
+      "augmented": {"files": 8, "correct_files": 0, "frames": 192, "correct": 0, "wrong": 0, "unclear": 192},
+      "diminished": {"files": 24, "correct_files": 24, "frames": 576, "correct": 569, "wrong": 0, "unclear": 7},
+      "dominant-seventh": {"files": 36, "correct_files": 35, "frames": 864, "correct": 848, "wrong": 0, "unclear": 16},
+      "half-diminished": {"files": 36, "correct_files": 0, "frames": 864, "correct": 0, "wrong": 101, "unclear": 763},
+      "major": {"files": 23, "correct_files": 22, "frames": 552, "correct": 521, "wrong": 3, "unclear": 28},
+      "major-seventh": {"files": 36, "correct_files": 32, "frames": 864, "correct": 767, "wrong": 75, "unclear": 22},
+      "minor": {"files": 24, "correct_files": 22, "frames": 576, "correct": 533, "wrong": 21, "unclear": 22},
+      "minor-seventh": {"files": 36, "correct_files": 30, "frames": 864, "correct": 695, "wrong": 64, "unclear": 105}
+    },
+    "P2": {
+      "augmented": {"files": 8, "correct_files": 0, "frames": 192, "correct": 0, "wrong": 0, "unclear": 192},
+      "diminished": {"files": 24, "correct_files": 24, "frames": 576, "correct": 566, "wrong": 1, "unclear": 9},
+      "dominant-seventh": {"files": 35, "correct_files": 34, "frames": 840, "correct": 807, "wrong": 24, "unclear": 9},
+      "half-diminished": {"files": 36, "correct_files": 0, "frames": 864, "correct": 0, "wrong": 27, "unclear": 837},
+      "major": {"files": 24, "correct_files": 23, "frames": 576, "correct": 560, "wrong": 0, "unclear": 16},
+      "major-seventh": {"files": 34, "correct_files": 30, "frames": 816, "correct": 714, "wrong": 75, "unclear": 27},
+      "minor": {"files": 24, "correct_files": 24, "frames": 576, "correct": 576, "wrong": 0, "unclear": 0},
+      "minor-seventh": {"files": 36, "correct_files": 32, "frames": 864, "correct": 751, "wrong": 72, "unclear": 41}
+    }
+  }
+}

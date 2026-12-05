@@ -1,0 +1,39 @@
+--- a/toolchain/zig-wrapper.zig
++++ b/toolchain/zig-wrapper.zig
+@@ -288,1 +288,1 @@
+-        try resolveColonLibraries(arena, cwd, &args);
++        try resolveColonLibraries(arena, cwd, &args, mem.indexOf(u8, run_mode.cc, "windows") != null);
+@@ -310,2 +310,3 @@
+     args: *ArrayListUnmanaged([]const u8),
++    windows_archives: bool,
+ ) error{OutOfMemory}!void {
+@@ -332,15 +333,14 @@
+-    var i: usize = 0;
+-    while (i + 1 < args.items.len) : (i += 1) {
+-        if (!mem.eql(u8, args.items[i], "-l")) continue;
+-        const next = args.items[i + 1];
+-        if (!mem.startsWith(u8, next, ":")) continue;
+-
+-        const filename = next[1..];
+-        for (lib_paths.items) |lib_path| {
+-            const full_path = try fs.path.join(arena, &[_][]const u8{ lib_path, filename });
+-            cwd.access(full_path, .{}) catch continue;
+-            args.items[i] = full_path;
+-            _ = args.orderedRemove(i + 1);
+-            break;
+-        }
+-    }
++    var i: usize = 0;
++    while (i < args.items.len) : (i += 1) {
++        const arg = args.items[i];
++        const separate = mem.eql(u8, arg, "-l") and i + 1 < args.items.len;
++        const library = if (separate) args.items[i + 1] else if (mem.startsWith(u8, arg, "-l")) arg[2..] else continue;
++        const filename = if (mem.startsWith(u8, library, ":")) library[1..] else if (windows_archives) try std.fmt.allocPrint(arena, "lib{s}.a", .{library}) else continue;
++        for (lib_paths.items) |lib_path| {
++            const full_path = try fs.path.join(arena, &[_][]const u8{ lib_path, filename });
++            cwd.access(full_path, .{}) catch continue;
++            args.items[i] = full_path;
++            if (separate) _ = args.orderedRemove(i + 1);
++            break;
++        }
++    }

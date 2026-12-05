@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <title>Return to ToanWood</title>
+</head>
+<body>
+  <p>Return to ToanWood. You can close this window.</p>
+  <script type="module">
+    const params = new URLSearchParams(location.search);
+    history.replaceState(null, "", location.pathname);
+    const state = params.get("state");
+    if (state && /^[A-Za-z0-9_-]{43}$/.test(state)) {
+      const channel = new BroadcastChannel(`toanwood:tone3000:${state}`);
+      channel.postMessage({
+        state, code: params.get("code"), toneId: params.get("tone_id"),
+        error: params.get("error"), canceled: params.get("canceled") === "true",
+      });
+      setTimeout(() => {
+        channel.close();
+        window.close();
+      }, 100);
+    }
+  </script>
+</body>
+</html>

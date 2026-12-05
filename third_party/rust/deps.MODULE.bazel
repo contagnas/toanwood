@@ -1,0 +1,110 @@
+# Same from_specs pattern as queensgame; Cargo is only used by Bazel to resolve
+# this locked dependency graph. There is no Cargo.toml or cargo build workflow.
+crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+crate.spec(package = "serde", version = "=1.0.228", features = ["derive"])
+crate.spec(package = "serde_json", version = "=1.0.150")
+crate.spec(package = "nam-rs", version = "=0.4.0")
+crate.spec(package = "rustfft", version = "=6.4.1")
+crate.spec(package = "hound", version = "=3.5.1")
+crate.spec(package = "cpal", version = "=0.18.2", features = ["jack"])
+crate.spec(package = "alsa-sys", version = "=0.4.0")
+crate.spec(package = "dasp_sample", version = "=0.11.0")
+crate.spec(package = "futures", version = "=0.3.32")
+crate.spec(package = "portable-atomic", version = "=1.15.0")
+crate.spec(package = "pulseaudio", version = "=0.3.2")
+crate.spec(package = "ringbuf", version = "=0.4.8")
+crate.spec(package = "zip", version = "=2.4.2", default_features = False, features = ["deflate"])
+crate.spec(package = "directories", version = "=6.0.0")
+crate.spec(package = "base64", version = "=0.22.1")
+crate.spec(package = "getrandom", version = "=0.4.3")
+crate.spec(package = "sha2", version = "=0.10.9")
+crate.spec(package = "url", version = "=2.5.8")
+crate.spec(package = "tiny_http", version = "=0.12.0")
+crate.spec(package = "ctrlc", version = "=3.5.4", features = ["termination"])
+crate.spec(package = "webbrowser", version = "=1.2.7")
+crate.spec(package = "ureq", version = "=3.5.2", default_features = False, features = ["rustls"])
+crate.spec(package = "embala-msi", version = "=0.6.0")
+crate.spec(package = "embala-pkg", version = "=0.6.0")
+crate.annotation(
+    crate = "embala-msi",
+    patches = ["//bazel/patches:embala_msi_user_install.patch"],
+    patch_args = ["-p1"],
+)
+crate.annotation(
+    crate = "alsa-sys",
+    gen_build_script = "off",
+    extra_aliased_targets = {"alsa_bindings": "bindings"},
+    deps = ["@@//third_party/alsa:asound"],
+    additive_build_file_content = """
+filegroup(name = "bindings", srcs = ["src/generated.rs"], visibility = ["//visibility:public"])
+""",
+)
+crate.annotation(crate = "jack-sys", patches = ["//bazel/patches:jack_sys_no_pkg_config.patch"], patch_args = ["-p1"])
+# The portable Linux executable connects directly to the PulseAudio protocol.
+# Other builds retain CPAL's regular platform audio backends.
+crate.annotation(
+    crate = "cpal",
+    patches = ["//bazel/patches:cpal_pulse_only.patch"],
+    patch_args = ["-p1"],
+    extra_aliased_targets = {"cpal_pulse": "pulse_only"},
+    additive_build_file_content = """
+rust_library(
+    name = "pulse_only",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    crate_name = "cpal",
+    edition = "2021",
+    crate_features = ["pulseaudio"],
+    rustc_flags = ["--cfg=cpal_pulse_only", "--cap-lints=allow"],
+    rustc_env_files = [":cargo_toml_env_vars"],
+    target_compatible_with = ["@platforms//os:linux", "@rules_rust//rust/platform:musl"],
+    deps = [
+        "@crates//:dasp_sample",
+        "@crates//:futures",
+        "@crates//:portable-atomic",
+        "@crates//:pulseaudio",
+    ],
+)
+""",
+)
+# These crates publish import archives. Their build scripts emit paths into a
+# temporary sandbox; declare the archives as native dependencies instead.
+crate.annotation(
+    crate = "windows_x86_64_gnu",
+    gen_build_script = "off",
+    deps = [":native_imports"],
+    additive_build_file_content = """
+load("@rules_cc//cc:defs.bzl", "cc_import")
+cc_import(name = "native_imports", static_library = "lib/libwindows.0.52.0.a")
+""",
+)
+crate.annotation(
+    crate = "winapi-x86_64-pc-windows-gnu",
+    gen_build_script = "off",
+    deps = [":kernel32_imports", ":user32_imports"],
+    additive_build_file_content = """
+load("@rules_cc//cc:defs.bzl", "cc_import")
+cc_import(name = "kernel32_imports", static_library = "lib/libwinapi_kernel32.a")
+cc_import(name = "user32_imports", static_library = "lib/libwinapi_user32.a")
+""",
+)
+_windows_imports = [crate.annotation_select(
+    crate = name,
+    triples = ["x86_64-pc-windows-gnu"],
+    compile_data = ["@@//bazel/tools:zig_dlltool", "@@//bazel/tools:zig_executable"],
+    rustc_flags = ["-C", "dlltool=$(execpath @@//bazel/tools:zig_dlltool)"],
+) for name in [
+    "find-msvc-tools", "getrandom", "libloading", "webbrowser",
+    "windows", "windows-core", "windows-future", "windows-numerics", "windows-result",
+    "windows-strings", "windows-sys", "windows-threading",
+]]
+crate.from_specs(
+    name = "crates",
+    cargo_lockfile = "//third_party/rust:Cargo.lock",
+    supported_platform_triples = [
+        "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
+        "x86_64-pc-windows-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin", "wasm32-unknown-unknown",
+    ],
+)
+use_repo(crate, "crates")

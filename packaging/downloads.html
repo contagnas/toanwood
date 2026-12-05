@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Install ToanWood Local</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="downloads.js" defer></script>
+</head>
+<body>
+  <main class="pair-page">
+    <section class="setup">
+      <h1>Install ToanWood Local</h1>
+      <p>Use your computer’s native audio engine for guitar input and playback.</p>
+      <div id="recommended-installer" aria-live="polite"></div>
+      <details id="all-installers" open>
+        <summary>All installers</summary>
+        <section id="windows-installer">
+          <h2>Windows</h2>
+          <p><a href="toanwood-local-windows-x64.msi" download>Download the Windows installer (x64)</a></p>
+        </section>
+        <section id="macos-installer">
+          <h2>macOS</h2>
+          <p><a href="toanwood-local-macos.pkg" download>Download the Mac installer</a></p>
+          <p>For Apple silicon and Intel. The package is unsigned.</p>
+        </section>
+        <section id="linux-installer">
+          <h2>Linux</h2>
+          <p>Paste this command into a terminal. It installs for your account on x86-64 or ARM64.</p>
+          <p><code id="linux-command">curl -fsSL https://toanwood.com/install.sh | bash</code></p>
+          <p><button id="copy-command" type="button" hidden>Copy install command</button> <a href="/install.sh">View install script</a></p>
+          <p>The app uses PulseAudio or PipeWire’s PulseAudio service.</p>
+        </section>
+      </details>
+      <template id="browser-option"><p><a href="/">Use ToanWood in your browser</a></p></template>
+      <p>After installation, choose <strong>Connect local audio</strong> on ToanWood.</p>
+      <details>
+        <summary>Linux builds for ALSA and JACK</summary>
+        <ul>
+          <li><a download href="toanwood-local-linux-x86_64-system-audio">Linux x86-64</a></li>
+          <li><a download href="toanwood-local-linux-aarch64-system-audio">Linux ARM64</a></li>
+        </ul>
+      </details>
+      <p><a href="/">Return to ToanWood</a> · <a href="/LICENSE">MIT license</a> · <a href="/THIRD_PARTY_NOTICES.md">Third-party notices</a></p>
+    </section>
+  </main>
+</body>
+</html>
