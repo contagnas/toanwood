@@ -64,7 +64,7 @@
           });
         in {
           deploy = pkgs.mkShell {
-            packages = [ pkgs.cntb self.packages.${system}.porkbun pkgs.openssh ];
+            packages = [ pkgs.cntb self.packages.${system}.porkbun pkgs.openssh pkgs.gh ];
           };
           default = developmentShell (if pkgs.stdenv.hostPlatform.isDarwin then pkgs.apple-sdk_15.sdkroot else null);
           release = developmentShell releaseSdk;

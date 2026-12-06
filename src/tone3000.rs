@@ -671,10 +671,23 @@ impl BrowserFlow {
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let mut input = BufReader::new(stream.take(8 * 1024));
         let mut line = String::new();
-        let length = BufReader::new(stream.take(8 * 1024)).read_line(&mut line)?;
+        let length = input.read_line(&mut line)?;
         if length == 0 || !line.ends_with('\n') {
             return Err("Invalid sign-in callback".into());
+        }
+        // Consume the headers before replying so closing the stream cannot reset
+        // a client whose request arrived in more than one TCP segment.
+        let mut header = Vec::new();
+        loop {
+            if input.read_until(b'\n', &mut header)? == 0 {
+                return Err("Incomplete sign-in callback".into());
+            }
+            if header == b"\r\n" || header == b"\n" {
+                break;
+            }
+            header.clear();
         }
         let mut request = line.split_ascii_whitespace();
         match (request.next(), request.next(), request.next()) {

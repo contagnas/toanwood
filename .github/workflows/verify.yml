@@ -1,5 +1,5 @@
-name: Verify
-on: [push, pull_request]
+name: Verify and deploy
+on: [push, pull_request, workflow_dispatch]
 
 permissions:
   contents: read
@@ -9,6 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: cachix/install-nix-action@d698718aa798980d17dd749f03beae0b51183399 # v31
       - run: nix develop --command bazel test --lockfile_mode=error //...
       - run: nix develop .#release --command bazel build --lockfile_mode=error //:production
@@ -25,3 +27,53 @@ jobs:
           done
           file bazel-bin/production/downloads/toanwood-local-windows-x64.msi | grep 'Composite Document'
           file bazel-bin/production/downloads/toanwood-local-macos.pkg | grep 'xar archive'
+      - name: Package production files
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: tar --dereference -czf "$RUNNER_TEMP/production.tar.gz" -C bazel-bin/production .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          name: production
+          path: ${{ runner.temp }}/production.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  production:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: https://toanwood.com/
+    concurrency:
+      group: toanwood-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: production
+          path: ${{ runner.temp }}
+      - name: Activate the verified build
+        env:
+          TOANWOOD_DEPLOY_KEY: ${{ secrets.TOANWOOD_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          latest=$(git ls-remote https://github.com/contagnas/toanwood.git refs/heads/main | cut -f1)
+          [[ "$latest" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$latest" != "$GITHUB_SHA" ]]; then
+            echo 'A newer commit is on main. Skipping this build.'
+            exit 0
+          fi
+          : "${TOANWOOD_DEPLOY_KEY:?Configure the production environment secret TOANWOOD_DEPLOY_KEY}"
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/toanwood-deploy.XXXXXXXX")
+          known_hosts=$(mktemp "$RUNNER_TEMP/toanwood-host.XXXXXXXX")
+          trap 'rm -f "$key" "$known_hosts"' EXIT
+          printf '%s\n' "$TOANWOOD_DEPLOY_KEY" > "$key"
+          unset TOANWOOD_DEPLOY_KEY
+          printf '%s\n' 'toanwood.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4iK1llKdWxTBf2ITEIbpFWGFuULrM0A7NGJx6cZyAx' > "$known_hosts"
+          ssh -T -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$known_hosts" -o ConnectTimeout=15 \
+            toanwood-deploy@toanwood.com "deploy $GITHUB_SHA" < "$RUNNER_TEMP/production.tar.gz"

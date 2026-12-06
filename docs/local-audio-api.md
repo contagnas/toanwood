@@ -27,20 +27,32 @@ exact origin.
 
 The public site uses [Caddy](../deploy/Caddyfile) on Contabo. It serves the
 `//:production` build from `/srv/toanwood/current` and renews the HTTPS certificates
-automatically. Run `nix develop .#deploy` for the Contabo and Porkbun CLIs.
+automatically. Run `nix develop .#deploy` for the GitHub, Contabo, and Porkbun CLIs.
 The hosted OAuth callback is `https://toanwood.com/tone3000-callback.html`.
 
-Build the complete public site and all desktop installers in one Bazel
-invocation.
+Pushes to `main` run the tests, build the site and desktop installers, and deploy
+the verified output. The production environment allows deployments from `main`.
+It uses `TOANWOOD_DEPLOY_KEY`, a dedicated SSH key restricted to the release
+activation command. The server switches releases atomically and restores the
+previous release if its HTTPS check fails. The workflow can also be run manually
+from `main`.
+
+Build the complete release locally with Bazel.
 
 ```bash
 nix develop .#release --command bazel build //:production
 ```
 
-Deploy `bazel-bin/production/` as a single directory. It includes the web app
+`bazel-bin/production/` includes the web app
 and its Linux installer script, Windows MSI, and universal macOS package.
 The release shell provides a pinned Apple SDK on Linux and
 macOS. Platform signing and notarization are separate distribution steps.
+
+To provision or rotate the deployment key, run `deploy/bootstrap.sh` as root on
+the server with the CI public key file. Keep `activate.sh` and `Caddyfile` alongside
+the script. Store the matching private key in the GitHub production environment
+using `gh secret set TOANWOOD_DEPLOY_KEY --env production`. Caddy configuration
+changes are applied by the bootstrap script.
 
 ```bash
 TOANWOOD_ALLOWED_ORIGINS=https://preview.example.org nix run . -- serve
@@ -108,4 +120,7 @@ before replacing `catalog.json` so both old and new lists stay usable. Keep the
 release's creator credit, license and any required notices with the catalog and
 its files. Caddy allows cross-origin reads of these public assets so the UI
 served by ToanWood Local can use the same library. GitHub Release assets can
-hold a versioned copy of the library separately from the source tree.
+hold a versioned copy of the library separately from the source tree. Attach a
+tarball containing `catalog.json` and `files/` to a tag such as `starter-tones-v1`,
+then stage and copy its contents to Caddy's starter tone directory. App deploys
+leave that directory in place.
