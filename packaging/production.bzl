@@ -22,9 +22,13 @@ def _desktop_impl(_settings, _attr):
 def _windows_impl(_settings, _attr):
     return _platforms(["windows_x86_64"])
 
+def _starter_catalog_impl(_settings, _attr):
+    return {"//command_line_option:platforms": ["//bazel/platforms:linux_musl_x86_64"]}
+
 _desktop = transition(implementation = _desktop_impl, inputs = [], outputs = ["//command_line_option:platforms"])
 _macos = transition(implementation = _macos_impl, inputs = [], outputs = ["//command_line_option:platforms"])
 _windows = transition(implementation = _windows_impl, inputs = [], outputs = ["//command_line_option:platforms"])
+_starter_catalog = transition(implementation = _starter_catalog_impl, inputs = [], outputs = ["//command_line_option:platforms"])
 
 def _production_impl(ctx):
     site = ctx.actions.declare_directory(ctx.label.name)
@@ -36,6 +40,9 @@ def _production_impl(ctx):
     args.add(ctx.file.downloads)
     args.add(ctx.file.download_script)
     args.add(ctx.file.linux_script)
+    catalog = ctx.executable._starter_catalog
+    inputs.append(catalog)
+    args.add(catalog)
     for name, app in sorted(ctx.split_attr.desktop.items() + ctx.split_attr.windows_app.items()):
         exe = app[DefaultInfo].files_to_run.executable
         inputs.append(exe)
@@ -66,6 +73,7 @@ production_release = rule(
         "download_script": attr.label(mandatory = True, allow_single_file = True),
         "linux_script": attr.label(mandatory = True, allow_single_file = True),
         "_assemble": attr.label(executable = True, cfg = "exec", default = "//packaging:assemble"),
+        "_starter_catalog": attr.label(executable = True, cfg = _starter_catalog, default = "//packaging:starter_catalog"),
         "_allowlist_function_transition": attr.label(
             default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
         ),

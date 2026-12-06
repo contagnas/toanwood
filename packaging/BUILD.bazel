@@ -1,4 +1,4 @@
-load("//bazel/rules:rust.bzl", "binary")
+load("//bazel/rules:rust.bzl", "binary", "test")
 load(":macos.bzl", "macos_launcher")
 
 exports_files(
@@ -12,6 +12,15 @@ binary(
     crate_root = "assemble.rs",
     deps = ["@crates//:embala-msi", "@crates//:embala-pkg", "@crates//:goblin", "@crates//:sha2"],
 )
+
+binary(
+    name = "starter_catalog",
+    srcs = ["starter_catalog.rs"],
+    crate_root = "starter_catalog.rs",
+    deps = ["@crates//:serde", "@crates//:serde_json", "@crates//:sha2"],
+)
+
+test(name = "starter_catalog_test", crate = ":starter_catalog", size = "small")
 
 macos_launcher(
     name = "macos_launcher",

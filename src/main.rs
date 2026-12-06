@@ -27,7 +27,6 @@ const HELP: &str = r#"ToanWood — guitar processor
 
   bazel run //:toanwood                         Start local audio and open the browser UI
   bazel run //:toanwood -- serve                 Run the loopback audio server only
-  bazel run //:toanwood -- serve-starters --tone-root PATH
   bazel run //:toanwood -- list                  List presets and scenes
   bazel run //:toanwood -- devices               List audio devices
   bazel run //:toanwood -- backends              List audio backends
@@ -54,7 +53,6 @@ Options:
   --output-db N            Output gain in dB (default: -12)
   --port N                 Local HTTP port (default: 44100)
   --web-root PATH          Override the bundled React UI directory
-  --tone-root PATH         Directory of NAM and WAV files for serve-starters
   --allow-origin ORIGIN    Additional exact HTTPS or loopback origin
   --tail N                 Render tail in seconds (default: 2, range: 0–30)
 
@@ -71,7 +69,6 @@ enum Command {
     Gui,
     Play,
     Serve,
-    ServeStarters,
     Launch,
     Help,
     #[cfg(target_os = "linux")]
@@ -100,7 +97,6 @@ impl Args {
             "gui" => Command::Gui,
             "play" => Command::Play,
             "serve" => Command::Serve,
-            "serve-starters" => Command::ServeStarters,
             START_URI if input.peek().is_none() => Command::Launch,
             "help" => Command::Help,
             #[cfg(target_os = "linux")]
@@ -138,7 +134,6 @@ impl Args {
             "output",
             "port",
             "web-root",
-            "tone-root",
             "allow-origin",
         ];
         while let Some(key) = input.next() {
@@ -302,14 +297,6 @@ fn run() -> Result<()> {
     if args.command == Command::Help {
         print!("{HELP}");
         return Ok(());
-    }
-    if args.command == Command::ServeStarters {
-        let root = args
-            .values
-            .get("tone-root")
-            .ok_or("serve-starters requires --tone-root")?;
-        let port = args.integer("port", 44101, 1, 65535)? as u16;
-        return server::starter::serve(Path::new(root), port);
     }
     #[cfg(target_os = "linux")]
     if args.command == Command::RegisterLaunch {

@@ -60,16 +60,12 @@ jobs:
           path: ${{ runner.temp }}
       - uses: cachix/install-nix-action@d698718aa798980d17dd749f03beae0b51183399 # v31
       - name: Package the site, Caddy, and starter tones
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           site=$(mktemp -d "$RUNNER_TEMP/toanwood-site.XXXXXXXX")
           mkdir -p -- "$site/downloads"
           tar --no-overwrite-dir -xzf "$RUNNER_TEMP/production.tar.gz" -C "$site"
-          tones=$(mktemp -d "$RUNNER_TEMP/toanwood-tones.XXXXXXXX")
-          bash deploy/fetch-starters.sh "$GITHUB_REPOSITORY" starter-tones-v1 "$tones"
-          nix run .#package-production -- "$site" "$tones" "$RUNNER_TEMP/toanwood-production.tar.gz"
+          nix run .#package-production -- "$site" "$RUNNER_TEMP/toanwood-production.tar.gz"
       - name: Activate the verified build
         env:
           TOANWOOD_DEPLOY_KEY: ${{ secrets.TOANWOOD_DEPLOY_KEY }}

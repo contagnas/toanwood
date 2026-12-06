@@ -74,11 +74,11 @@
         let
           pkgs = pkgsFor system;
           productionRecipe = pkgs.writeText "toanwood-production-recipe.nix" ''
-            { site, tones }:
+            site:
             import ${./deploy/production.nix} {
               pkgs = import ${nixpkgs} { system = "${system}"; };
               ops = ${./deploy};
-              inherit site tones;
+              inherit site;
             }
           '';
           linker = nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux
@@ -131,29 +131,23 @@
             name = "package-toanwood-production";
             runtimeInputs = [ pkgs.nix pkgs.coreutils ];
             text = ''
-              if [[ $# != 3 ]]; then
-                echo 'Usage: package-toanwood-production BAZEL_SITE STARTER_TONES OUTPUT_TARBALL' >&2
+              if [[ $# != 2 ]]; then
+                echo 'Usage: package-toanwood-production BAZEL_SITE OUTPUT_TARBALL' >&2
                 exit 2
               fi
               TOANWOOD_BUNDLE_SITE=$(realpath -e -- "$1")
-              TOANWOOD_BUNDLE_TONES=$(realpath -e -- "$2")
-              export TOANWOOD_BUNDLE_SITE TOANWOOD_BUNDLE_TONES
-              if [[ ! -d "$TOANWOOD_BUNDLE_SITE" || ! -d "$TOANWOOD_BUNDLE_TONES" ]]; then
-                echo 'The Bazel site and starter-tone inputs must be directories.' >&2
+              export TOANWOOD_BUNDLE_SITE
+              if [[ ! -d "$TOANWOOD_BUNDLE_SITE" ]]; then
+                echo 'The Bazel site input must be a directory.' >&2
                 exit 2
               fi
               bundle=$(nix build --impure --no-link --print-out-paths --expr '
-                let
-                  source = var: name: builtins.path {
-                    path = builtins.toPath (builtins.getEnv var);
-                    inherit name;
-                  };
-                in import ${productionRecipe} {
-                  site = source "TOANWOOD_BUNDLE_SITE" "toanwood-bazel-site";
-                  tones = source "TOANWOOD_BUNDLE_TONES" "toanwood-starter-tones";
-                }
+                import ${productionRecipe} (builtins.path {
+                  path = builtins.toPath (builtins.getEnv "TOANWOOD_BUNDLE_SITE");
+                  name = "toanwood-bazel-site";
+                })
               ')
-              cp -- "$bundle/production.tar.gz" "$3"
+              cp -- "$bundle/production.tar.gz" "$2"
             '';
           };
         });

@@ -24,9 +24,10 @@ total=0
 while read -r mode _owner size _date _time name; do
   [[ $size =~ ^[0-9]+$ && ${#size} -le 9 ]] || fail 'Invalid archive member size.'
   case "$name" in
-    ./|./downloads/|./starter-tones/|./runtime/) [[ $mode == d* ]] || fail 'Invalid archive directory.' ;;
-    ./starter-tones/*)
-      [[ $mode == -* && $name =~ ^\./starter-tones/[a-zA-Z0-9][a-zA-Z0-9._-]*\.(nam|wav)$ ]] || fail 'Invalid starter tone member.'
+    ./|./downloads/|./starter-tones/|./starter-tones/files/|./runtime/) [[ $mode == d* ]] || fail 'Invalid archive directory.' ;;
+    ./starter-tones/catalog.json) [[ $mode == -* ]] || fail 'Invalid starter tone catalog.' ;;
+    ./starter-tones/files/*)
+      [[ $mode == -* && $name =~ ^\./starter-tones/files/[0-9a-f]{64}\.(nam|wav)$ ]] || fail 'Invalid starter tone member.'
       ;;
     ./runtime/*)
       [[ $mode == -* && $name =~ ^\./runtime/[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || fail 'Invalid runtime member.'
@@ -39,10 +40,10 @@ while read -r mode _owner size _date _time name; do
   (( total <= 256 * 1024 * 1024 )) || fail 'Unpacked release is too large.'
 done < "$stage/members"
 
-mkdir -p -- "$stage/site/downloads" "$stage/site/starter-tones" "$stage/site/runtime"
+mkdir -p -- "$stage/site/downloads" "$stage/site/starter-tones/files" "$stage/site/runtime"
 tar --extract --no-same-owner --no-same-permissions --no-overwrite-dir --file "$archive" -C "$stage/site"
 for file in index.html app.js style.css worklet.js browser_dsp.wasm install.sh downloads/index.html \
-  runtime/caddy runtime/Caddyfile runtime/ca-bundle.crt; do
+  runtime/caddy runtime/Caddyfile runtime/ca-bundle.crt starter-tones/catalog.json; do
   [[ -s "$stage/site/$file" ]] || fail "Release is missing $file."
 done
 runtime="$stage/site/runtime"
@@ -61,11 +62,13 @@ fi
 
 tone_files="$root/../starter-tones/files"
 shopt -s nullglob
-tones=("$stage/site/starter-tones/"*)
+tones=("$stage/site/starter-tones/files/"*)
 [[ ${#tones[@]} -gt 0 ]] || fail 'Release is missing its starter tones.'
 for tone in "${tones[@]}"; do
   checksum=$(sha256sum -- "$tone" | cut -d ' ' -f1)
-  published="$tone_files/$checksum.${tone##*.}"
+  name=${tone##*/}
+  [[ $checksum == "${name%.*}" ]] || fail 'A starter tone does not match its filename.'
+  published="$tone_files/$name"
   if [[ -e $published ]]; then
     cmp -s -- "$tone" "$published" || fail 'An existing starter tone failed verification.'
     ln -f -- "$published" "$tone"
@@ -88,19 +91,19 @@ activate() {
 
 activate "releases/$revision"
 expected=$(sha256sum -- "$release/app.js" | cut -d ' ' -f1)
-restart_catalog() { sudo -n /usr/bin/systemctl restart toanwood-catalog.service; }
+expected_catalog=$(sha256sum -- "$release/starter-tones/catalog.json" | cut -d ' ' -f1)
 update_caddy() {
   [[ $1 == none ]] || sudo -n /usr/bin/systemctl "$1" caddy.service
 }
-if ! update_caddy "$caddy_action" || ! restart_catalog \
+if ! update_caddy "$caddy_action" \
   || ! served=$(curl --fail --silent --show-error --max-time 15 \
   --resolve toanwood.com:443:127.0.0.1 https://toanwood.com/app.js | sha256sum | cut -d ' ' -f1) \
   || [[ $served != "$expected" ]] \
-  || ! curl --fail --silent --show-error --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 \
-    --resolve toanwood.com:443:127.0.0.1 https://toanwood.com/starter-tones/catalog.json > /dev/null; then
+  || ! served_catalog=$(curl --fail --silent --show-error --max-time 15 \
+  --resolve toanwood.com:443:127.0.0.1 https://toanwood.com/starter-tones/catalog.json | sha256sum | cut -d ' ' -f1) \
+  || [[ $served_catalog != "$expected_catalog" ]]; then
   activate "$previous"
   update_caddy "$caddy_action" || true
-  restart_catalog || true
   fail 'Production verification failed. Restored the previous release.'
 fi
 

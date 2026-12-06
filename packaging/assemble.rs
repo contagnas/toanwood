@@ -32,7 +32,11 @@ fn main() -> Result<()> {
     let download_page = args.next().ok_or("Missing downloads page")?;
     let download_script = args.next().ok_or("Missing download page script")?;
     let linux_script = args.next().ok_or("Missing Linux install template")?;
+    let starter_catalog = args.next().ok_or("Missing starter tone catalog builder")?;
     copy_tree(&web, &site)?;
+    let runtime = site.join("runtime");
+    fs::create_dir(&runtime)?;
+    fs::copy(starter_catalog, runtime.join("starter-catalog"))?;
     let downloads = site.join("downloads");
     fs::create_dir(&downloads)?;
     fs::copy(download_page, downloads.join("index.html"))?;

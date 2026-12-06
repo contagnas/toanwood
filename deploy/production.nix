@@ -1,21 +1,24 @@
-{ pkgs, site, tones, ops }:
+{ pkgs, site, ops }:
 
 let
   caddy = pkgs.pkgsStatic.caddy;
+  release = builtins.fromJSON (builtins.readFile (ops + "/starter-tones.json"));
+  tones = pkgs.linkFarm "toanwood-starter-tones" (pkgs.lib.mapAttrsToList (name: sha256: {
+    inherit name;
+    path = pkgs.fetchurl { inherit name sha256; url = "${release.url}/${name}"; };
+  }) release.files);
 in
 pkgs.runCommand "toanwood-production-bundle" {
   nativeBuildInputs = [ pkgs.binutils ];
 } ''
-  mkdir -p "$out" bundle/runtime bundle/starter-tones
+  mkdir -p "$out" bundle/runtime
   cp -RL ${site}/. bundle/
-  shopt -s nullglob
-  captures=(${tones}/*.nam ${tones}/*.wav)
-  test "''${#captures[@]}" -gt 0
-  cp "''${captures[@]}" bundle/starter-tones/
+  ${site}/runtime/starter-catalog ${tones} bundle/starter-tones
+  rm -- bundle/runtime/starter-catalog
 
   install -m 0755 ${caddy}/bin/caddy bundle/runtime/caddy
   install -m 0644 ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt bundle/runtime/ca-bundle.crt
-  install -m 0644 ${ops}/{Caddyfile,activate.sh,bootstrap.sh,caddy-launch.sh,caddy.service,toanwood-catalog.service} bundle/runtime/
+  install -m 0644 ${ops}/{Caddyfile,activate.sh,bootstrap.sh,caddy-launch.sh,caddy.service} bundle/runtime/
   program_headers=$(readelf -l bundle/runtime/caddy)
   if grep -q 'Requesting program interpreter' <<< "$program_headers"; then
     echo 'The production Caddy executable must run without a Nix store.' >&2

@@ -30,8 +30,8 @@ The public site uses [Caddy](../deploy/Caddyfile) on Contabo. It serves the
 automatically. Run `nix develop .#deploy` for the GitHub, Contabo, and Porkbun CLIs.
 The hosted OAuth callback is `https://toanwood.com/tone3000-callback.html`.
 
-Pushes to `main` run the tests and build the site and desktop installers with
-Bazel. Nix then packages that output, the verified starter tones, a static Caddy
+Pushes to `main` run the tests and build the site, desktop installers, and
+starter-tone catalog tool with Bazel. Nix then packages the site, the verified starter tones, a static Caddy
 executable and CA bundle, the Caddy configuration, and the service setup files.
 The production environment uses `TOANWOOD_DEPLOY_KEY` to send the bundle to
 Contabo and activate it. The host uses Ubuntu's systemd to run the services and
@@ -49,11 +49,10 @@ and its Linux installer script, Windows MSI, and universal macOS package.
 The release shell provides a pinned Apple SDK on Linux and
 macOS. Platform signing and notarization are separate distribution steps.
 
-On x86-64 Linux, assemble the deployment bundle after fetching the starter tones with
-`deploy/fetch-starters.sh`.
+On x86-64 Linux, assemble the deployment bundle with Nix.
 
 ```bash
-nix run .#package-production -- bazel-bin/production /path/to/starter-tones /tmp/toanwood-production.tar.gz
+nix run .#package-production -- bazel-bin/production /tmp/toanwood-production.tar.gz
 ```
 
 To provision or rotate the deployment key, run `deploy/bootstrap.sh` as root on
@@ -118,12 +117,13 @@ playback stay on the machine running the audio server.
 
 ## Starter tone library
 
-The deployment job downloads the individual NAM and WAV attachments from the
-`starter-tones-v1` GitHub release and verifies their SHA-256 digests. To select a
-new pack, publish its files under a new tag and update the tag in the workflow.
+Nix fetches the NAM and WAV attachments listed in
+[the starter tone lock file](../deploy/starter-tones.json) and verifies each
+SHA-256 digest. To update the library, publish the new files as GitHub Release
+assets and update the pinned release URL, filenames, and digests.
 
-The Rust catalog service reads embedded NAM metadata and WAV RIFF INFO tags from
-the active release. It supplies `/starter-tones/catalog.json` when the picker
-opens. Caddy serves the selected capture at `/starter-tones/files/<sha256>.<ext>`
-and allows cross-origin reads from the ToanWood Local UI. Content-addressed
-files stay available across releases for pickers that are already open.
+The Nix build runs the Bazel-built tool over the embedded NAM metadata and WAV
+RIFF INFO tags. Caddy serves the generated `/starter-tones/catalog.json` and
+the selected capture at `/starter-tones/files/<sha256>.<ext>`. Both paths allow
+cross-origin reads from ToanWood Local. Content-addressed files stay available
+across releases for pickers that are already open.

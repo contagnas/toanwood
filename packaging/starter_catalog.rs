@@ -1,14 +1,13 @@
-use super::{CAPTURE_LIMIT, bytes, failure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs,
-    net::{Ipv4Addr, SocketAddrV4},
-    path::Path,
+    env, fs,
+    path::{Path, PathBuf},
 };
-use tiny_http::{Method, Server};
-use toanwood::Result;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const CAPTURE_LIMIT: u64 = 32 * 1024 * 1024;
 
 #[derive(Default, Deserialize)]
 struct Metadata {
@@ -83,21 +82,23 @@ fn wave_metadata(wav: &[u8]) -> Result<Metadata> {
     Ok(metadata)
 }
 
-fn catalog(root: &Path) -> Result<Catalog> {
+fn package(root: &Path, output: &Path) -> Result<()> {
     let mut groups = BTreeMap::<_, Vec<Variant>>::new();
+    let files = output.join("files");
+    fs::create_dir_all(&files)?;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
         let format = path.extension().and_then(|ext| ext.to_str());
-        if !entry.file_type()?.is_file() || !matches!(format, Some("nam" | "wav")) {
+        let Some(extension @ ("nam" | "wav")) = format else {
             continue;
-        }
-        let size = entry.metadata()?.len();
-        if size == 0 || size > CAPTURE_LIMIT as u64 {
+        };
+        let file = fs::metadata(&path)?;
+        if !file.is_file() || file.len() == 0 || file.len() > CAPTURE_LIMIT {
             return Err(format!("Invalid starter tone size for {}", path.display()).into());
         }
         let data = fs::read(&path)?;
-        let wav = format == Some("wav");
+        let wav = extension == "wav";
         let metadata = if wav {
             wave_metadata(&data)
         } else {
@@ -123,6 +124,8 @@ fn catalog(root: &Path) -> Result<Catalog> {
             (false, "studio") if title.to_ascii_lowercase().contains("enhancer") => 0,
             (false, _) => 1,
         };
+        let sha256 = format!("{:x}", Sha256::digest(&data));
+        fs::write(files.join(format!("{sha256}.{extension}")), data)?;
         groups
             .entry((
                 slot,
@@ -131,15 +134,12 @@ fn catalog(root: &Path) -> Result<Catalog> {
                 metadata.license.unwrap_or_default(),
             ))
             .or_default()
-            .push(Variant {
-                name,
-                sha256: format!("{:x}", Sha256::digest(&data)),
-            });
+            .push(Variant { name, sha256 });
     }
     if groups.is_empty() {
         return Err("The starter tone directory is empty".into());
     }
-    Ok(Catalog {
+    let catalog = Catalog {
         tones: groups
             .into_iter()
             .map(|((slot, title, creator, license), mut variants)| {
@@ -155,23 +155,16 @@ fn catalog(root: &Path) -> Result<Catalog> {
                 }
             })
             .collect(),
-    })
+    };
+    serde_json::to_writer(fs::File::create(output.join("catalog.json"))?, &catalog)?;
+    Ok(())
 }
 
-pub fn serve(root: &Path, port: u16) -> Result<()> {
-    let data = serde_json::to_vec(&catalog(root)?)?;
-    let server = Server::http(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
-    for request in server.incoming_requests() {
-        let response = match (request.method(), request.url().split('?').next()) {
-            (Method::Get | Method::Head, Some("/starter-tones/catalog.json")) => {
-                bytes(200, "application/json", data.clone())
-            }
-            (_, Some("/starter-tones/catalog.json")) => failure(405, "Method not allowed"),
-            _ => failure(404, "Not found"),
-        };
-        let _ = request.respond(response);
-    }
-    Ok(())
+fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1).map(PathBuf::from);
+    let input = args.next().ok_or("Missing starter tone input directory")?;
+    let output = args.next().ok_or("Missing starter tone output directory")?;
+    package(&input, &output)
 }
 
 #[cfg(test)]

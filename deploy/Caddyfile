@@ -6,8 +6,9 @@ toanwood.com {
 		X-Content-Type-Options "nosniff"
 	}
 	handle /starter-tones/catalog.json {
+		root * /srv/toanwood/current
 		header Access-Control-Allow-Origin "*"
-		reverse_proxy 127.0.0.1:44101
+		file_server
 	}
 	handle_path /starter-tones/files/* {
 		root * /srv/toanwood/starter-tones/files
