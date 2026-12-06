@@ -386,9 +386,9 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
     },
     control(data) { return data.action === "levels" ? setLevels(data) : change("/control", { data }); },
     nativeControl(data) { return change("/control", { data }); },
-    importFile(slot, file) {
-      const { preset, scene } = store.get();
-      return change(`/capture${params({ preset, scene, slot, name: file.name })}`, { file, timeout: 30000 });
+    importFile(slot, file, target = store.get(), signal) {
+      const { preset, scene } = target;
+      return change(`/capture${params({ preset, scene, slot, name: file.name })}`, { file, timeout: 30000 }, signal);
     },
     applyTone(slot, tone, model, target, signal, expectedModel) {
       const { preset, scene } = target;

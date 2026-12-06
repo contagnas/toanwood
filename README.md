@@ -39,7 +39,8 @@ slots in playback order.
 3. **Cabinet** takes a WAV speaker and microphone impulse response.
 4. **Reverb** takes a WAV room impulse response with a wet/dry **Mix** control.
 
-Use **Load NAM** or **Load WAV** to import a file. Open **TONE3000** on a slot to
+Use **Load NAM** or **Load WAV** to import a file. The **Starter tones** picker
+downloads a capture only when you select it. Open **TONE3000** on a slot to
 browse compatible community captures. Choose a variant and click **Demo** to
 hear it while keeping the catalog open, or **Select** to load it and close the
 catalog. Closing the catalog keeps your last demo in the rig. Use

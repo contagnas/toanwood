@@ -93,3 +93,19 @@ with a `config` object, `levels` with `input_db`, `output_db` and `muted`,
 channel indices are zero-based. The slot order is pedal, amp, cabinet, reverb.
 The API transmits controls, files and measurements. Guitar capture, DSP and
 playback stay on the machine running the audio server.
+
+## Starter tone library
+
+Caddy serves `/starter-tones/` from `/srv/toanwood/starter-tones`, independently
+of the Bazel release. The browser and local audio UI fetch `catalog.json` when
+the picker opens and fetch one capture when the user selects a variant.
+An entry in `tones` has a `title`, `slot`, `creator`, `license`, optional `source`
+URL, and `variants` with a `name` and lowercase `sha256` for each file. Use slot
+0 for pedal NAMs, 1 for amp NAMs, 2 for cabinet IRs, and 3 for reverb IRs.
+
+Place assets in `files/<sha256>.nam` or `files/<sha256>.wav`. Publish files
+before replacing `catalog.json` so both old and new lists stay usable. Keep the
+release's creator credit, license and any required notices with the catalog and
+its files. Caddy allows cross-origin reads of these public assets so the UI
+served by ToanWood Local can use the same library. GitHub Release assets can
+hold a versioned copy of the library separately from the source tree.

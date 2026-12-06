@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Catalog, VariantSelect } from "./catalog.tsx";
+import { StarterTones } from "./starter-tones.tsx";
 import { createBrowserEngine } from "./browser.ts";
 import { connectFromPopup, createNativeEngine, findLocalServer, LocalAudioUnavailable, waitForLocalServer, type PairedConnection } from "./local-server.ts";
 import { SLOTS, httpsUrl } from "./tone3000.ts";
@@ -27,8 +28,9 @@ function TopBar({ children }: { children?: ReactNode }) {
   </div></header>;
 }
 
-function Stage({ slot, state, engine, control, openCatalog, perform }: AudioControls & {
+function Stage({ slot, state, engine, control, openCatalog, openStarters, perform }: AudioControls & {
   slot: Slot; engine: Engine; openCatalog(slot: Slot, source?: CaptureSource): void; perform: Perform;
+  openStarters(slot: Slot): void;
 }) {
   const { label, format } = SLOTS[slot];
   const file = useRef<HTMLInputElement>(null);
@@ -80,6 +82,7 @@ function Stage({ slot, state, engine, control, openCatalog, perform }: AudioCont
       }} />
       <button type="button" disabled={disabled} onClick={() => file.current?.click()} aria-label={`Load ${label.toLowerCase()} ${extension}`}>Load {extension}</button>
       {capture && <button type="button" disabled={disabled} onClick={() => control({ ...target, action: "clear" })} aria-label={`Clear ${label.toLowerCase()}`}>Clear</button>}
+      <button type="button" disabled={disabled} onClick={() => openStarters(slot)} aria-label={`Browse starter tones for ${label.toLowerCase()}`}>Starter tones</button>
       <button type="button" disabled={disabled} onClick={() => openCatalog(slot)} aria-label={`Browse TONE3000 for ${label.toLowerCase()}`}>TONE3000</button>
     </div>
   </li>;
@@ -329,6 +332,7 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
 }) {
   const state = useSyncExternalStore<EngineState>(engine.store.subscribe, engine.store.get);
   const [catalog, setCatalog] = useState<CatalogTarget | null>(null);
+  const [starters, setStarters] = useState<Slot | null>(null);
   const [error, setError] = useState("");
   const perform = useCallback(async (task: Task) => {
     setError("");
@@ -381,12 +385,13 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
         <div className="endpoint"><span aria-hidden="true" />Guitar input</div>
         {state.rigs?.length > 0 && !state.standard_chain && <p className="hint">This rig has a custom signal chain.</p>}
         <ol className="stages">{SLOTS.map(({ slot, label }) => <Stage slot={slot} key={label} state={state} engine={engine} control={control}
-          openCatalog={(slot, source) => setCatalog({ slot, source })} perform={perform} />)}</ol>
+          openCatalog={(slot, source) => setCatalog({ slot, source })} openStarters={setStarters} perform={perform} />)}</ol>
         <div className="endpoint"><span aria-hidden="true" />Audio output</div>
       </section>
       <AudioSetup state={state} control={control} engine={engine} />
     </main>
     {catalog && <Catalog {...catalog} engine={engine} onClose={() => setCatalog(null)} />}
+    {starters !== null && <StarterTones key={engine.kind} slot={starters} engine={engine} onClose={() => setStarters(null)} />}
   </>;
 }
 

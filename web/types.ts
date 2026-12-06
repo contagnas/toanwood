@@ -184,7 +184,7 @@ interface EngineBase<State, Telemetry> {
   start(): Promise<void>;
   close(): void | Promise<void>;
   control(action: SharedControl): Promise<void>;
-  importFile(slot: Slot, file: File): Promise<void>;
+  importFile(slot: Slot, file: File, target?: Target, signal?: AbortSignal): Promise<void>;
   applyTone(slot: Slot, tone: Tone, model: Model, target: Target, signal: AbortSignal, expectedModel?: number): Promise<void>;
 }
 

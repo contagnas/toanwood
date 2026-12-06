@@ -565,7 +565,11 @@ export function createBrowserEngine(
         if (rigError) await persistRig();
       });
     },
-    importFile(slot, file) { return capture(slot, { file, name: file.name }); },
+    importFile(slot, file, target, signal) {
+      signal?.throwIfAborted();
+      if (target && target.preset !== rig.preset) throw new Error("The selected rig changed.");
+      return capture(slot, { file, name: file.name }, signal);
+    },
     async applyTone(slot, tone, model, target, signal, expectedModel) {
       if (target.preset !== rig.preset) return;
       const source = rig.captures[slot]?.source;
