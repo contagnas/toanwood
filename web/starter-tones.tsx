@@ -52,7 +52,10 @@ function StarterRow({ tone, busy, choose }: {
   return <li className="catalog-variant">
     <div className="catalog-tone-info">
       <strong>{tone.title}</strong>
-      <span className="catalog-meta">{source ? <a href={source} target="_blank" rel="noreferrer">{tone.creator}</a> : tone.creator} · {tone.license}</span>
+      {(tone.creator || tone.license) && <span className="catalog-meta">
+        {source ? <a href={source} target="_blank" rel="noreferrer">{tone.creator}</a> : tone.creator}
+        {tone.creator && tone.license && " · "}{tone.license}
+      </span>}
     </div>
     <div className="catalog-actions">
       {tone.variants.length > 1 && <select className="catalog-variant-picker" aria-label={`Variant of ${tone.title}`}

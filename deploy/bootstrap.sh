@@ -18,13 +18,20 @@ if ! id "$ci_user" >/dev/null 2>&1; then
   useradd --system --user-group --home-dir "$ci_home" --shell /bin/bash "$ci_user"
 fi
 install -d -m 0755 -o root -g root "$ci_home" "$ci_home/.ssh" "$site/starter-tones"
-install -d -m 0755 -o "$ci_user" -g "$ci_user" "$site/ci" "$site/ci/releases"
+install -d -m 0755 -o "$ci_user" -g "$ci_user" "$site/ci" "$site/ci/releases" "$site/starter-tones/files"
+find "$site/starter-tones/files" -maxdepth 1 -type f ! -user "$ci_user" -exec chown -- "$ci_user:$ci_user" {} +
 install -m 0755 -o root -g root "$scripts/activate.sh" /usr/local/bin/toanwood-deploy
+install -m 0644 -o root -g root "$scripts/toanwood-catalog.service" /etc/systemd/system/toanwood-catalog.service
 printf 'restrict,command="/usr/local/bin/toanwood-deploy" %s %s\n' "$key_type" "$key_data" > "$ci_home/.ssh/authorized_keys"
 chmod 0644 "$ci_home/.ssh/authorized_keys"
 
 stage=$(mktemp -d "$site/.setup.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
+printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl restart toanwood-catalog.service\n' "$ci_user" > "$stage/sudoers"
+visudo -cf "$stage/sudoers"
+install -m 0440 -o root -g root "$stage/sudoers" /etc/sudoers.d/toanwood-catalog
+systemctl daemon-reload
+systemctl enable toanwood-catalog.service
 if [[ ! -L "$site/ci/current" ]]; then
   ln -s -- "$previous" "$site/ci/current"
 fi
@@ -32,9 +39,13 @@ if [[ $(readlink -- "$site/current") != ci/current ]]; then
   ln -s ci/current "$stage/current"
   mv -Tf -- "$stage/current" "$site/current"
 fi
-if [[ ! -e "$site/starter-tones/catalog.json" ]]; then
-  printf '%s\n' '{"tones":[]}' > "$site/starter-tones/catalog.json"
+if [[ ! -d "$site/current/starter-tones" ]]; then
+  echo 'Deploy a release with starter tones before enabling the Caddy catalog route.'
+  exit 0
 fi
+systemctl start toanwood-catalog.service
+curl --fail --silent --show-error --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 \
+  http://127.0.0.1:44101/starter-tones/catalog.json > /dev/null
 
 if ! cmp -s -- "$scripts/Caddyfile" /etc/caddy/Caddyfile; then
   cp -- /etc/caddy/Caddyfile "$stage/Caddyfile.previous"

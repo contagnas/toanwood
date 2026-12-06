@@ -51,10 +51,23 @@ jobs:
       group: toanwood-production
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: production
           path: ${{ runner.temp }}
+      - name: Sync starter tones from GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          site=$(mktemp -d "$RUNNER_TEMP/toanwood-site.XXXXXXXX")
+          mkdir -p -- "$site/downloads"
+          tar --no-overwrite-dir -xzf "$RUNNER_TEMP/production.tar.gz" -C "$site"
+          bash deploy/fetch-starters.sh "$GITHUB_REPOSITORY" starter-tones-v1 "$site/starter-tones"
+          tar -czf "$RUNNER_TEMP/production-with-tones.tar.gz" -C "$site" .
       - name: Activate the verified build
         env:
           TOANWOOD_DEPLOY_KEY: ${{ secrets.TOANWOOD_DEPLOY_KEY }}
@@ -76,4 +89,4 @@ jobs:
           printf '%s\n' 'toanwood.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4iK1llKdWxTBf2ITEIbpFWGFuULrM0A7NGJx6cZyAx' > "$known_hosts"
           ssh -T -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$known_hosts" -o ConnectTimeout=15 \
-            toanwood-deploy@toanwood.com "deploy $GITHUB_SHA" < "$RUNNER_TEMP/production.tar.gz"
+            toanwood-deploy@toanwood.com "deploy $GITHUB_SHA" < "$RUNNER_TEMP/production-with-tones.tar.gz"

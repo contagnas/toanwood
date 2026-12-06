@@ -1,5 +1,6 @@
 //! Loopback HTTP control for the native guitar engine.
 mod catalog;
+pub mod starter;
 
 use self::catalog::Catalog;
 use crate::{

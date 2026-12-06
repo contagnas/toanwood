@@ -55,6 +55,7 @@ APP_SRCS = [
     "src/main.rs",
     "src/server.rs",
     "src/server/catalog.rs",
+    "src/server/starter.rs",
     "src/session.rs",
     "src/settings.rs",
     "src/tone3000.rs",

@@ -49,10 +49,11 @@ The release shell provides a pinned Apple SDK on Linux and
 macOS. Platform signing and notarization are separate distribution steps.
 
 To provision or rotate the deployment key, run `deploy/bootstrap.sh` as root on
-the server with the CI public key file. Keep `activate.sh` and `Caddyfile` alongside
-the script. Store the matching private key in the GitHub production environment
-using `gh secret set TOANWOOD_DEPLOY_KEY --env production`. Caddy configuration
-changes are applied by the bootstrap script.
+the server with the CI public key file. Keep the other files from `deploy/`
+alongside the script. Store the matching private key in the GitHub production
+environment using `gh secret set TOANWOOD_DEPLOY_KEY --env production`. On an
+existing installation without release-managed starter tones, rerun bootstrap
+after the first deployment to switch Caddy to the Rust catalog service.
 
 ```bash
 TOANWOOD_ALLOWED_ORIGINS=https://preview.example.org nix run . -- serve
@@ -108,19 +109,12 @@ playback stay on the machine running the audio server.
 
 ## Starter tone library
 
-Caddy serves `/starter-tones/` from `/srv/toanwood/starter-tones`, independently
-of the Bazel release. The browser and local audio UI fetch `catalog.json` when
-the picker opens and fetch one capture when the user selects a variant.
-An entry in `tones` has a `title`, `slot`, `creator`, `license`, optional `source`
-URL, and `variants` with a `name` and lowercase `sha256` for each file. Use slot
-0 for pedal NAMs, 1 for amp NAMs, 2 for cabinet IRs, and 3 for reverb IRs.
+The deployment job downloads the individual NAM and WAV attachments from the
+`starter-tones-v1` GitHub release and verifies their SHA-256 digests. To select a
+new pack, publish its files under a new tag and update the tag in the workflow.
 
-Place assets in `files/<sha256>.nam` or `files/<sha256>.wav`. Publish files
-before replacing `catalog.json` so both old and new lists stay usable. Keep the
-release's creator credit, license and any required notices with the catalog and
-its files. Caddy allows cross-origin reads of these public assets so the UI
-served by ToanWood Local can use the same library. GitHub Release assets can
-hold a versioned copy of the library separately from the source tree. Attach a
-tarball containing `catalog.json` and `files/` to a tag such as `starter-tones-v1`,
-then stage and copy its contents to Caddy's starter tone directory. App deploys
-leave that directory in place.
+The Rust catalog service reads embedded NAM metadata and WAV RIFF INFO tags from
+the active release. It supplies `/starter-tones/catalog.json` when the picker
+opens. Caddy serves the selected capture at `/starter-tones/files/<sha256>.<ext>`
+and allows cross-origin reads from the ToanWood Local UI. Content-addressed
+files stay available across releases for pickers that are already open.
