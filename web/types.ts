@@ -7,8 +7,6 @@ export const architectureSchema = z.enum(["1", "2"]);
 export type Architecture = z.infer<typeof architectureSchema>;
 export const feedSchema = z.enum(["trending", "latest", "favorited", "created", "downloaded"]);
 export type Feed = z.infer<typeof feedSchema>;
-export const ampKindSchema = z.enum(["unknown", "head", "amp_and_cab"]);
-export type AmpKind = z.infer<typeof ampKindSchema>;
 export const namSizeSchema = z.enum(["full", "lite"]);
 export type NamSize = z.infer<typeof namSizeSchema>;
 
@@ -40,23 +38,42 @@ export const captureSchema = z.object({
 export type Capture = z.infer<typeof captureSchema>;
 export const browserCaptureSchema = z.extend(captureSchema, { file: z.instanceof(File) });
 export type BrowserCapture = z.infer<typeof browserCaptureSchema>;
+export const pointSchema = z.object({ x: z.number(), y: z.number() });
+export const graphNodeSchema = z.object({
+  id: z.string(), type: z.string(), label: z.string(), enabled: z.boolean(),
+  params: z.record(z.string(), z.number()), position: z.optional(pointSchema),
+  starterVariant: z.optional(z.string()),
+});
+export const graphEdgeSchema = z.object({
+  from: z.string(), to: z.string(), fromPort: z.number(), toPort: z.number(), gain: z.number(),
+});
+export const graphSchema = z.object({ nodes: z.array(graphNodeSchema), edges: z.array(graphEdgeSchema) });
+export type EffectNode = z.infer<typeof graphNodeSchema>;
+export type EffectEdge = z.infer<typeof graphEdgeSchema>;
+export type EffectGraph = z.infer<typeof graphSchema>;
 export const browserRigSchema = z.object({
-  preset: z.int().check(z.minimum(0), z.maximum(3)),
-  captures: z.tuple([
-    z.nullable(browserCaptureSchema), z.nullable(browserCaptureSchema),
-    z.nullable(browserCaptureSchema), z.nullable(browserCaptureSchema),
-  ]),
-  ampMode: z.union([z.literal(0), z.literal(1), z.literal(2)]), mix: z.number(),
+  name: z.string(), graph: graphSchema, captures: z.record(z.string(), browserCaptureSchema),
+});
+export const browserWorkspaceSchema = z.object({
+  preset: z.int().check(z.minimum(0)), rigs: z.array(browserRigSchema).check(z.minLength(1)),
 });
 export type BrowserRig = z.infer<typeof browserRigSchema>;
+export type BrowserWorkspace = z.infer<typeof browserWorkspaceSchema>;
 
-export type Target = { preset: number; scene: number };
-export type CatalogSelection = { slot: Slot; architecture: Architecture };
+export type Target = { preset: number; scene: number; node?: string | undefined };
+export type CaptureDestination = Target & {
+  node: string;
+  graph?: EffectGraph | undefined;
+  expected_revision?: number | undefined;
+  keep_size?: boolean | undefined;
+};
+export type CatalogSelection = { slot?: Slot | undefined; architecture: Architecture };
 export type CatalogPage<T> = { data: T[]; total_pages?: number | undefined };
 export interface CatalogService {
   session(): Promise<{ user?: CatalogUser | null | undefined; busy?: boolean | undefined; error?: string | null | undefined }>;
   authorize(signal: AbortSignal, selection?: CatalogSelection): Promise<number | null>;
-  feed(slot: Slot, feed: Feed, page: number): Promise<{ data: Tone[]; more: boolean }>;
+  feed(slot: Slot | undefined, feed: Feed, page: number): Promise<{ data: Tone[]; more: boolean }>;
+  trending(signal: AbortSignal): Promise<Tone[]>;
   tone(id: number | string): Promise<Tone>;
   models(tone: Tone, architecture: Architecture, page: number): Promise<CatalogPage<Model>>;
   signout(): Promise<unknown>;
@@ -111,16 +128,12 @@ interface CommonState extends Target {
   config: AudioConfig;
   outputs: { id: string; name: string }[];
   rigs: z.infer<typeof rigNameSchema>[];
-  captures: (Capture | null)[];
+  graph: EffectGraph;
+  graph_captures: Record<string, Capture>;
   status: string;
   busy: boolean;
   playing: boolean;
-  standard_chain: boolean;
   outputSupported: boolean;
-  amp_kind?: AmpKind | null | undefined;
-  stock_amp?: string | null | undefined;
-  stock_room?: boolean;
-  reverb_mix?: number | null;
   error?: string | null | undefined;
   storage_error?: string | null;
   deviceError?: string;
@@ -162,16 +175,12 @@ export type SharedControl =
   | ({ action: "levels" } & LevelChanges)
   | { action: "route"; config: AudioConfig }
   | ({ action: "rig" } & Target)
-  | (Target & (
-    | { action: "amp_kind"; kind: AmpKind }
-    | { action: "nam_size"; slot: Slot; size: NamSize }
-    | { action: "reverb_mix"; mix: number }
-    | { action: "clear"; slot: Slot }
-  ));
+  | (Target & { action: "graph"; graph: EffectGraph })
+  | (Target & { action: "clear"; slot: Slot })
+  | { action: "copy"; preset: number }
+  | { action: "rename"; preset: number; name: string };
 
 export type NativeControl =
-  | { action: "copy"; preset: number }
-  | { action: "rename"; preset: number; name: string }
   | { action: "analysis"; enabled: boolean; reference: number }
   | { action: "scan" | "cancel_scan" };
 
@@ -184,8 +193,8 @@ interface EngineBase<State, Telemetry> {
   start(): Promise<void>;
   close(): void | Promise<void>;
   control(action: SharedControl): Promise<void>;
-  importFile(slot: Slot, file: File, target?: Target, signal?: AbortSignal): Promise<void>;
-  applyTone(slot: Slot, tone: Tone, model: Model, target: Target, signal: AbortSignal, expectedModel?: number): Promise<void>;
+  importFile(slot: Slot, file: File, target: CaptureDestination, signal?: AbortSignal): Promise<void>;
+  applyTone(slot: Slot, tone: Tone, model: Model, target: CaptureDestination, signal: AbortSignal, expectedModel?: number): Promise<void>;
 }
 
 export interface NativeEngine extends EngineBase<NativeEngineState, NativeTelemetry> {

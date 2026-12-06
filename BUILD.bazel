@@ -10,7 +10,13 @@ config_setting(name = "linux_musl", constraint_values = ["@platforms//os:linux",
 platform(name = "browser_platform", constraint_values = ["@platforms//cpu:wasm32", "@platforms//os:none"])
 
 exports_files(
-    ["LICENSE", "THIRD_PARTY_NOTICES.md", "assets/tone3000-logo.png", "tests/data/native-state.json"],
+    [
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+        "assets/starter-overdrive.nam",
+        "assets/tone3000-logo.png",
+        "tests/data/native-state.json",
+    ],
     visibility = ["//web:__pkg__"],
 )
 
@@ -25,7 +31,7 @@ library(
     crate_name = "toanwood",
     srcs = glob(["src/**/*.rs"], exclude = ["src/main.rs", "src/server.rs", "src/server/**", "src/workspace.rs", "src/session.rs", "src/settings.rs", "src/tone3000.rs", "src/launcher.rs"]),
     crate_root = "src/lib.rs",
-    compile_data = glob(["tests/data/*"]),
+    compile_data = ["assets/starter-overdrive.nam"] + glob(["tests/data/*"]),
     deps = [
         "@crates//:serde",
         "@crates//:serde_json",
@@ -44,7 +50,7 @@ rust_shared_library(
     name = "browser_dsp",
     srcs = ["//web:dsp.rs"],
     crate_root = "//web:dsp.rs",
-    deps = [":engine"],
+    deps = [":engine", "@crates//:serde_json"],
     edition = "2024",
     target_compatible_with = ["@platforms//cpu:wasm32"],
     visibility = ["//web:__pkg__"],

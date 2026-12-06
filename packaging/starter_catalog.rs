@@ -14,7 +14,6 @@ struct Metadata {
     name: Option<String>,
     gear_model: Option<String>,
     gear_type: Option<String>,
-    modeled_by: Option<String>,
     license: Option<String>,
 }
 
@@ -32,7 +31,7 @@ struct Catalog {
 struct Tone {
     title: String,
     slot: u8,
-    creator: String,
+    gear: String,
     license: String,
     variants: Vec<Variant>,
 }
@@ -66,7 +65,6 @@ fn wave_metadata(wav: &[u8]) -> Result<Metadata> {
             let field = match tag {
                 b"INAM" => &mut metadata.name,
                 b"IPRD" => &mut metadata.gear_model,
-                b"IART" => &mut metadata.modeled_by,
                 b"IGNR" => &mut metadata.gear_type,
                 b"ICOP" => &mut metadata.license,
                 _ => continue,
@@ -116,7 +114,11 @@ fn package(root: &Path, output: &Path) -> Result<()> {
             .gear_model
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| name.clone());
-        let gear = metadata.gear_type.unwrap_or_default().to_ascii_lowercase();
+        let gear = metadata
+            .gear_type
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
         let slot = match (wav, gear.as_str()) {
             (true, "reverb" | "space") => 3,
             (true, _) => 2,
@@ -127,12 +129,7 @@ fn package(root: &Path, output: &Path) -> Result<()> {
         let sha256 = format!("{:x}", Sha256::digest(&data));
         fs::write(files.join(format!("{sha256}.{extension}")), data)?;
         groups
-            .entry((
-                slot,
-                title,
-                metadata.modeled_by.unwrap_or_default(),
-                metadata.license.unwrap_or_default(),
-            ))
+            .entry((slot, title, gear, metadata.license.unwrap_or_default()))
             .or_default()
             .push(Variant { name, sha256 });
     }
@@ -142,14 +139,14 @@ fn package(root: &Path, output: &Path) -> Result<()> {
     let catalog = Catalog {
         tones: groups
             .into_iter()
-            .map(|((slot, title, creator, license), mut variants)| {
+            .map(|((slot, title, gear, license), mut variants)| {
                 variants.sort_by(|left, right| {
                     (&left.name, &left.sha256).cmp(&(&right.name, &right.sha256))
                 });
                 Tone {
                     title,
                     slot,
-                    creator,
+                    gear,
                     license,
                     variants,
                 }

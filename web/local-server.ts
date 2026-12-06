@@ -1,12 +1,13 @@
 import { z } from "zod/mini";
 import {
-  activeRigSchema, analysisSchema, ampKindSchema, apiErrorSchema, catalogPage, configSchema, defaultConfig, errorMessage,
-  levelsSchema, metersSchema, modelSchema, namSizeSchema, pairingMessageSchema, parseStored, queryParams, rigNameSchema,
+  activeRigSchema, analysisSchema, apiErrorSchema, catalogPage, configSchema, defaultConfig, errorMessage,
+  graphSchema, levelsSchema, metersSchema, modelSchema, namSizeSchema, pairingMessageSchema, parseStored, queryParams, rigNameSchema,
   tokenSchema, toneSchema, userSchema,
-  type CatalogSelection, type CatalogService, type LevelChanges, type NativeControl, type NativeEngine, type NativeEngineState, type NativeTelemetry, type Query,
-  type SharedControl, type Slot, type Target,
+  type CaptureDestination, type CatalogSelection, type CatalogService, type LevelChanges, type NativeControl, type NativeEngine, type NativeEngineState, type NativeTelemetry, type Query,
+  type SharedControl, type Slot,
 } from "./types.ts";
 import { createStore } from "./store.ts";
+import { directGraph } from "./effect-graph.ts";
 
 const LOOPBACK = "http://127.0.0.1:44100";
 const TOKEN_KEY = "toanwood.local-audio";
@@ -36,8 +37,8 @@ function rememberToken(origin: string, token: string) {
 interface RequestOptions {
   token?: string;
   data?: SharedControl | NativeControl | { action: "play" } | CatalogSelection
-    | (Target & { slot: Slot; tone: number; model: number; expected_model?: number | undefined }) | Record<string, never>;
-  file?: File;
+    | (CaptureDestination & { slot: Slot; tone: number; model: number; expected_model?: number | undefined }) | Record<string, never>;
+  file?: Blob;
   method?: "GET" | "POST";
   signal?: AbortSignal;
   timeout?: number;
@@ -161,6 +162,9 @@ const nativeSourceSchema = z.object({
   tone_id: z.number(), title: z.string(), creator: z.string(), tone_url: z.nullish(z.string()),
   model: z.nullish(z.object({ id: z.number(), name: z.string() })),
 });
+const nativeCaptureSchema = z.object({
+  name: z.string(), source: z.nullable(nativeSourceSchema), size: z.nullish(namSizeSchema),
+});
 const scanSchema = z.object({
   running: z.boolean(), status: z.nullable(z.string()),
   reports: z.array(z.object({
@@ -171,11 +175,8 @@ const scanSchema = z.object({
 export const nativeStateSchema = z.extend(levelsSchema, {
   config: configSchema, backend: z.nullable(z.string()), requested: z.boolean(), busy: z.boolean(), playing: z.boolean(),
   error: z.nullable(z.string()), storage_error: z.nullable(z.string()), preset: z.number(), scene: z.number(),
-  rigs: z.array(rigNameSchema), captures: z.array(z.nullable(z.object({
-    name: z.string(), source: z.nullable(nativeSourceSchema), size: z.nullish(namSizeSchema),
-  }))),
-  standard_chain: z.boolean(), amp_kind: z.nullable(ampKindSchema), stock_amp: z.nullable(z.string()),
-  stock_room: z.boolean(), reverb_mix: z.nullable(z.number()), meters: z.nullable(metersSchema), active_config: z.nullable(configSchema),
+  rigs: z.array(rigNameSchema), graph: graphSchema, graph_captures: z.record(z.string(), nativeCaptureSchema),
+  meters: z.nullable(metersSchema), active_config: z.nullable(configSchema),
   analysis: analysisSchema, scan: scanSchema, active_rig: z.nullable(activeRigSchema), rig_revision: z.optional(z.number()),
 });
 type NativeState = z.infer<typeof nativeStateSchema>;
@@ -193,7 +194,7 @@ function normalizeSource(source: z.infer<typeof nativeSourceSchema> | null) {
 export function createNativeEngine({ origin, token }: PairedConnection, disconnected: (error: unknown) => void): NativeEngine {
   const store = createStore<NativeEngineState>({
     kind: "native", busy: true, config: defaultConfig, status: "Connecting to local audio…", outputs: [],
-    rigs: [], captures: [], preset: 0, scene: 0, playing: false, standard_chain: true, outputSupported: false,
+    rigs: [], graph: directGraph(), graph_captures: {}, preset: 0, scene: 0, playing: false, outputSupported: false,
     levels: null, backends: [], scan: { running: false, status: null },
     active_rig: null, active_config: null, rig_revision: undefined,
   });
@@ -202,8 +203,9 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
   const abort = new AbortController();
   let finished = false;
   let devices: Device[] = [];
-  let backend: string | undefined;
+  let inventoryBackend: string | undefined;
   let inventoryChecked = -Infinity;
+  let inventoryPending = false;
   let scanning = false;
   let scanStatus: string | null = null;
   let revision = 0;
@@ -242,7 +244,8 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
       ...(includeLevels && { levels: { input_db, output_db, muted } }),
       outputs: devices.filter(device => device.direction !== "Input"),
       outputSupported: true,
-      captures: state.captures.map(capture => capture && { ...capture, source: normalizeSource(capture.source) }),
+      graph_captures: Object.fromEntries(Object.entries(state.graph_captures).map(([id, capture]) =>
+        [id, { ...capture, source: normalizeSource(capture.source) }])),
       status: state.playing ? "" : state.busy ? "Opening native audio…" : "Local audio is idle.",
     };
     const encoded = JSON.stringify(next);
@@ -253,11 +256,20 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
   }
 
   async function refreshDevices(name: string) {
+    inventoryBackend = name;
     inventoryChecked = performance.now();
-    const result = await send(z.object({ devices: z.array(deviceSchema), backends: z.array(z.string()) }), `/devices${params({ backend: name })}`);
-    devices = result.devices;
-    backend = name;
-    store.set({ backends: result.backends, deviceError: "" });
+    inventoryPending = true;
+    try {
+      const result = await send(z.object({ devices: z.array(deviceSchema), backends: z.array(z.string()) }), `/devices${params({ backend: name })}`);
+      if (!finished) {
+        devices = result.devices;
+        store.set({ backends: result.backends, deviceError: "" });
+      }
+    } catch (error) {
+      if (!finished) store.set({ deviceError: errorMessage(error) });
+    } finally {
+      inventoryPending = false;
+    }
   }
 
   async function poll() {
@@ -270,8 +282,8 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
           (state.scan.status !== null && state.scan.status !== scanStatus));
         scanning = state.scan.running;
         scanStatus = state.scan.status;
-        if (backend !== name || scanEnded || performance.now() - inventoryChecked >= 4000) {
-          try { await refreshDevices(name); } catch (error) { store.set({ deviceError: errorMessage(error) }); }
+        if (!inventoryPending && (inventoryBackend !== name || scanEnded || performance.now() - inventoryChecked >= 4000)) {
+          void refreshDevices(name);
         }
         if (!finished && pending === 0 && before === revision) apply(state);
         failures = 0;
@@ -363,8 +375,17 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
       }
     },
     async feed(slot, feed, page) {
-      const result = await send(catalogPage(toneSchema), `/catalog/feed${params({ slot, feed, page })}`);
+      const result = await send(catalogPage(toneSchema), `/catalog/feed${params({ feed, page, ...(slot === undefined ? {} : { slot }) })}`);
       return { data: result.data, more: page < (result.total_pages ?? 1) };
+    },
+    async trending(signal) {
+      const request = AbortSignal.any([abort.signal, signal]);
+      const schema = z.object({ data: z.array(toneSchema), busy: z.optional(z.boolean()) });
+      while (true) {
+        const result = await send(schema, "/catalog/trending", { signal: request, timeout: 30000 });
+        if (!result.busy) return result.data;
+        await sleep(250, request);
+      }
     },
     tone: id => send(toneSchema, `/catalog/tone${params({ id })}`),
     models: (tone, architecture, page) => send(catalogPage(modelSchema), `/catalog/models${params({ tone: tone.id, architecture, page })}`),
@@ -386,14 +407,18 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
     },
     control(data) { return data.action === "levels" ? setLevels(data) : change("/control", { data }); },
     nativeControl(data) { return change("/control", { data }); },
-    importFile(slot, file, target = store.get(), signal) {
-      const { preset, scene } = target;
-      return change(`/capture${params({ preset, scene, slot, name: file.name })}`, { file, timeout: 30000 }, signal);
+    importFile(slot, file, target, signal) {
+      const { preset, scene, node, graph, expected_revision, keep_size } = target;
+      const prefix = graph ? new TextEncoder().encode(JSON.stringify(graph)) : null;
+      const body = prefix ? new Blob([prefix, file]) : file;
+      return change(`/capture${params({ preset, scene, slot, node, name: file.name, graph_bytes: prefix?.byteLength ?? 0,
+        ...(keep_size ? { keep_size: "true" } : {}),
+        ...(expected_revision === undefined ? {} : { expected_revision }) })}`,
+        { file: body, timeout: 30000 }, signal);
     },
     applyTone(slot, tone, model, target, signal, expectedModel) {
-      const { preset, scene } = target;
       return change("/catalog/apply", {
-        data: { preset, scene, slot, tone: tone.id, model: model.id, expected_model: expectedModel }, timeout: 45000,
+        data: { ...target, slot, tone: tone.id, model: model.id, expected_model: expectedModel }, timeout: 45000,
       }, signal);
     },
   };

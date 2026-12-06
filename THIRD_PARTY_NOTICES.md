@@ -8,12 +8,14 @@ creators. https://www.tone3000.com/api#design-requirements
 
 ## Runtime dependencies
 
-Pinned versions and source checksums are in `third_party/rust/Cargo.lock`.
+Pinned versions and source checksums are in `third_party/rust/Cargo.lock` and
+`web/pnpm-lock.yaml`.
 Dependencies retain their upstream licenses:
 
 | Component | License | Use |
 | --- | --- | --- |
 | React and React DOM | MIT | Browser interface |
+| React Flow | MIT | Effect graph editor |
 | Zod | MIT | Validation of web API messages and browser storage |
 | tiny_http | MIT OR Apache-2.0 | Loopback HTTP control |
 | ctrlc | MIT OR Apache-2.0 | Graceful server shutdown |
@@ -77,7 +79,11 @@ included. Differences and recognition limitations are documented in
 nam-rs carries notices for its inference references: neural-amp-modeler,
 NeuralAmpModelerCore and NeuralAudio. These projects are MIT licensed.
 
-NeuralAmpModelerCore: Copyright (c) 2023 Steven Atkinson.
+## MIT license text
+
+Copyright (c) 2019-2025 webkid GmbH (React Flow and `@xyflow/system`).
+
+Copyright (c) 2023 Steven Atkinson (NeuralAmpModelerCore).
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

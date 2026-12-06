@@ -25,6 +25,9 @@ def _ts_bundle_impl(ctx):
     )
     extension = ".mjs" if ctx.attr.platform == "node" else ".js"
     output = ctx.actions.declare_file(ctx.label.name + extension)
+    outputs = [output]
+    if ctx.attr.css:
+        outputs.append(ctx.actions.declare_file(ctx.label.name + ".css"))
     args = ctx.actions.args()
     args.add(entry)
     args.add_all([
@@ -43,11 +46,11 @@ def _ts_bundle_impl(ctx):
         executable = esbuild,
         arguments = [args],
         inputs = depset([entry, tsconfig] + sources, transitive = [dependencies]),
-        outputs = [output],
+        outputs = outputs,
         mnemonic = "Esbuild",
     )
     return [
-        DefaultInfo(files = depset([output])),
+        DefaultInfo(files = depset(outputs)),
         OutputGroupInfo(_validation = depset(ctx.files.checks)),
     ]
 
@@ -58,6 +61,7 @@ ts_bundle = rule(
         "srcs": attr.label_list(allow_files = [".ts", ".tsx"]),
         "deps": attr.label_list(),
         "checks": attr.label_list(),
+        "css": attr.bool(),
         "platform": attr.string(default = "browser", values = ["browser", "node"]),
         "tsconfig": attr.label(default = ":tsconfig.json", allow_single_file = [".json"]),
     },

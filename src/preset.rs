@@ -12,7 +12,7 @@ const MAX_ENTRY: u64 = 32 * 1024 * 1024;
 const STOCK_AMP: &str = "__toanwood_stock_amp_";
 const STOCK_ROOM: &str = "__toanwood_stock_room__";
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct Node {
     pub id: String,
     #[serde(rename = "type")]
@@ -25,6 +25,20 @@ pub struct Node {
     pub params: HashMap<String, f32>,
     #[serde(default)]
     pub resources: Vec<ResourceRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<Position>,
+    #[serde(
+        rename = "starterVariant",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub starter_variant: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+pub struct Position {
+    pub x: f32,
+    pub y: f32,
 }
 fn yes() -> bool {
     true
@@ -47,6 +61,17 @@ impl Node {
                 .map(|(key, value)| ((*key).into(), *value))
                 .collect(),
             resources: Vec::new(),
+            position: None,
+            starter_variant: None,
+        }
+    }
+
+    pub fn capture_slot(&self) -> Option<RigSlot> {
+        match self.kind.as_str() {
+            "nam" => Some(RigSlot::Amp),
+            "cab_ir" => Some(RigSlot::Cabinet),
+            "reverb_ir" => Some(RigSlot::Reverb),
+            _ => None,
         }
     }
 
@@ -59,13 +84,13 @@ impl Node {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct ResourceRef {
     #[serde(rename = "resourceId")]
     pub id: String,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct Edge {
     pub from: String,
     pub to: String,
@@ -91,12 +116,24 @@ fn unity() -> f32 {
     1.0
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct SignalGraph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
 }
 impl SignalGraph {
+    pub fn same_audio(&self, other: &Self) -> bool {
+        self.edges == other.edges
+            && self.nodes.len() == other.nodes.len()
+            && self.nodes.iter().zip(&other.nodes).all(|(a, b)| {
+                a.id == b.id
+                    && a.kind == b.kind
+                    && a.enabled == b.enabled
+                    && a.params == b.params
+                    && a.resources == b.resources
+            })
+    }
+
     fn chain(effects: impl IntoIterator<Item = Node>) -> Self {
         let nodes: Vec<_> = std::iter::once(Node::new("__input__", "input", "Input", &[]))
             .chain(effects)
@@ -363,6 +400,40 @@ pub struct Library {
     next_rig: usize,
 }
 impl Library {
+    pub fn workspace() -> Self {
+        let mut library = Self::empty();
+        library.new_rig();
+        library
+    }
+
+    pub fn starter_workspace() -> Result<Self> {
+        let mut library = Self::workspace();
+        let name = "Starter Overdrive";
+        let capture = NamImport::read(
+            name,
+            "Medium-gain overdrive into a vintage tube combo with its cabinet.".into(),
+            &include_bytes!("../assets/starter-overdrive.nam")[..],
+        )?;
+        let amp = "starter-amp";
+        let preset = &mut library.presets[0];
+        preset.name.clone_from(&capture.name);
+        preset.description.clone_from(&capture.description);
+        preset.graph = SignalGraph::chain([Node::new(amp, "nam", name, &[])]);
+        library.set_node_capture(0, 0, amp, Some(CaptureImport::Nam(capture)), None, false)?;
+        Ok(library)
+    }
+
+    fn empty() -> Self {
+        Self {
+            presets: Vec::new(),
+            resources: HashMap::new(),
+            revisions: HashMap::new(),
+            edit_revision: 0,
+            next_import: 0,
+            next_rig: 0,
+        }
+    }
+
     pub fn factory() -> Result<Self> {
         let preset = |id: &str, name: &str, description: &str, effects| Preset {
             id: id.into(),
@@ -437,12 +508,41 @@ impl Library {
         ];
         Ok(Self {
             presets,
-            resources: HashMap::new(),
-            revisions: HashMap::new(),
-            edit_revision: 0,
-            next_import: 0,
-            next_rig: 0,
+            ..Self::empty()
         })
+    }
+
+    pub fn remove_factory_defaults(&mut self, selected: usize) -> Option<usize> {
+        let stock = Self::factory().expect("factory presets");
+        let mut selected_index = None;
+        let mut index = 0;
+        let mut kept = 0;
+        self.presets.retain_mut(|preset| {
+            let default = stock.presets.iter().find(|p| p.id == preset.id);
+            let keep = match default {
+                Some(original) if preset.name == original.name && preset.scenes.is_empty() => {
+                    if preset.graph == original.graph {
+                        false
+                    } else {
+                        preset.name = format!("{} rig", original.name);
+                        true
+                    }
+                }
+                _ => true,
+            };
+            if keep {
+                if selected == index {
+                    selected_index = Some(kept);
+                }
+                kept += 1;
+            }
+            index += 1;
+            keep
+        });
+        if self.presets.is_empty() {
+            self.new_rig();
+        }
+        selected_index
     }
 
     fn rig_graph(effects: Vec<Node>) -> SignalGraph {
@@ -478,7 +578,7 @@ impl Library {
                 name,
                 description: String::new(),
                 scenes: Vec::new(),
-                graph: Self::rig_graph(Vec::new()),
+                graph: SignalGraph::chain([]),
             });
             self.edit_revision += 1;
             return index;
@@ -694,6 +794,7 @@ impl Library {
 
     pub fn add_nam(&mut self, import: NamImport) -> Result<usize> {
         let index = self.new_rig();
+        self.presets[index].graph = Self::rig_graph(Vec::new());
         self.presets[index].name.clone_from(&import.name);
         self.presets[index]
             .description
@@ -741,62 +842,134 @@ impl Library {
         self.revisions.get(&(preset, scene)).copied().unwrap_or(0)
     }
 
+    fn graph_changed(&mut self, preset: usize, scene: usize) {
+        *self.revisions.entry((preset, scene)).or_default() += 1;
+        self.edit_revision += 1;
+    }
+
+    fn prune_captures(&mut self) {
+        let used: std::collections::HashSet<_> = self
+            .presets
+            .iter()
+            .flat_map(|p| std::iter::once(&p.graph).chain(p.scenes.iter().map(|s| &s.graph)))
+            .flat_map(|g| g.nodes.iter().flat_map(|n| &n.resources))
+            .map(|r| r.id.as_str())
+            .collect();
+        self.resources.retain(|id, _| used.contains(id.as_str()));
+    }
+
+    /// Apply a graph edit while keeping capture references owned by the library.
+    pub fn replace_graph(
+        &mut self,
+        preset: usize,
+        scene: usize,
+        mut graph: SignalGraph,
+    ) -> Result<bool> {
+        let previous = self.graph(preset, scene)?;
+        for node in &mut graph.nodes {
+            node.resources = previous
+                .nodes
+                .iter()
+                .find(|old| old.id == node.id && old.kind == node.kind)
+                .map(|old| old.resources.clone())
+                .unwrap_or_default();
+        }
+        if previous == &graph {
+            return Ok(false);
+        }
+        let changed = !previous.same_audio(&graph);
+        if changed {
+            crate::graph::Graph::new_mono_input(&graph, self)?;
+        }
+        *self.graph_mut(preset, scene)? = graph;
+        if changed {
+            self.prune_captures();
+            self.graph_changed(preset, scene);
+        } else {
+            self.edit_revision += 1;
+        }
+        Ok(changed)
+    }
+
+    pub fn node_capture(&self, node: &Node) -> Option<(Option<NamSize>, Option<&CaptureSource>)> {
+        let reference = node.resources.first()?;
+        let resource = self.resources.get(&reference.id)?;
+        let size = node
+            .capture_slot()
+            .filter(|slot| slot.ir().is_none())
+            .and_then(|_| self.prepared_nam(&reference.id).ok())
+            .filter(|model| model.is_slimmable())
+            .map(|_| NamSize::from_node(node));
+        Some((size, resource.source.as_ref()))
+    }
+
+    pub fn set_node_capture(
+        &mut self,
+        preset: usize,
+        scene: usize,
+        target: &str,
+        capture: Option<CaptureImport>,
+        source: Option<CaptureSource>,
+        keep_size: bool,
+    ) -> Result<()> {
+        let slot = self
+            .graph(preset, scene)?
+            .nodes
+            .iter()
+            .find(|node| node.id == target)
+            .and_then(Node::capture_slot)
+            .ok_or("The capture effect no longer exists")?;
+        let keep_size = keep_size
+            && matches!(&capture, Some(CaptureImport::Nam(model)) if model.prepared.is_slimmable());
+        let resource = match capture {
+            Some(CaptureImport::Nam(model)) if slot.ir().is_none() => Some((
+                model.name,
+                CaptureResource {
+                    bytes: model.bytes,
+                    prepared: Arc::new(OnceLock::from(Ok(model.prepared))),
+                    kind: model.kind,
+                    source,
+                },
+            )),
+            Some(CaptureImport::Ir(ir)) if slot.ir() == Some(ir.kind) => Some((
+                ir.name,
+                CaptureResource {
+                    bytes: ir.bytes,
+                    prepared: Arc::default(),
+                    kind: NamKind::Unknown,
+                    source,
+                },
+            )),
+            Some(_) => return Err("The capture does not match this effect".into()),
+            None => None,
+        };
+        let id = self.capture_id();
+        let node = self
+            .graph_mut(preset, scene)?
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == target)
+            .expect("capture effect checked");
+        if !keep_size {
+            node.params.remove(NAM_SIZE_PARAM);
+        }
+        node.resources.clear();
+        if let Some((name, resource)) = resource {
+            node.label = name;
+            node.resources.push(ResourceRef { id: id.clone() });
+            self.resources.insert(id, resource);
+        }
+        self.prune_captures();
+        self.graph_changed(preset, scene);
+        Ok(())
+    }
+
     fn slot_node(&self, preset: usize, scene: usize, slot: RigSlot) -> Option<&Node> {
         self.graph(preset, scene)
             .ok()?
             .nodes
             .iter()
             .find(|node| node.id == slot.node_id())
-    }
-
-    pub fn uses_standard_chain(&self, preset: usize, scene: usize) -> bool {
-        self.slot_node(preset, scene, RigSlot::Amp).is_some()
-    }
-
-    pub fn stock_amp_label(&self, preset: usize, scene: usize) -> Option<&'static str> {
-        let mut stock = self
-            .graph(preset, scene)
-            .ok()?
-            .nodes
-            .iter()
-            .filter(|node| node.id.starts_with(STOCK_AMP))
-            .peekable();
-        stock.peek()?;
-        Some(if stock.any(|node| node.kind == "soft_clip") {
-            "Crunch shaping (built in)"
-        } else {
-            "Clean shaping (built in)"
-        })
-    }
-
-    /// Identity of the current capture, even when its slot is bypassed.
-    pub fn slot_capture_id(&self, preset: usize, scene: usize, slot: RigSlot) -> Option<&str> {
-        Some(&self.slot_node(preset, scene, slot)?.resources.first()?.id)
-    }
-
-    pub fn capture_source(
-        &self,
-        preset: usize,
-        scene: usize,
-        slot: RigSlot,
-    ) -> Option<&CaptureSource> {
-        let id = self.slot_capture_id(preset, scene, slot)?;
-        self.resources.get(id)?.source.as_ref()
-    }
-
-    pub fn set_capture_source(
-        &mut self,
-        preset: usize,
-        scene: usize,
-        slot: RigSlot,
-        source: CaptureSource,
-    ) {
-        if let Some(id) = self.slot_capture_id(preset, scene, slot).map(str::to_owned)
-            && let Some(resource) = self.resources.get_mut(&id)
-        {
-            resource.source = Some(source);
-            self.edit_revision += 1;
-        }
     }
 
     pub fn nam_at(&self, preset: usize, scene: usize, slot: RigSlot) -> Option<(&str, NamKind)> {
@@ -843,11 +1016,6 @@ impl Library {
             }
         }
         self.refresh_rig(preset, scene)
-    }
-
-    pub fn has_room(&self, preset: usize, scene: usize) -> bool {
-        self.graph(preset, scene)
-            .is_ok_and(|graph| graph.nodes.iter().any(|node| node.id == STOCK_ROOM))
     }
 
     pub fn set_nam(

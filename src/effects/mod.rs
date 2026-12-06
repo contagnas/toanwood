@@ -42,7 +42,7 @@ impl Effect {
         mono: bool,
         nam_budget: &mut usize,
     ) -> Result<Self> {
-        if !n.enabled {
+        if !n.enabled || (n.capture_slot().is_some() && n.resources.is_empty()) {
             return Ok(Self::Gain(1.0));
         }
         let kind = n.kind.as_str();

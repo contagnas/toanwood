@@ -1118,6 +1118,8 @@ mod tests {
             enabled: true,
             params: HashMap::new(),
             resources: vec![],
+            position: None,
+            starter_variant: None,
         };
         let graph = Graph::new(
             &SignalGraph {

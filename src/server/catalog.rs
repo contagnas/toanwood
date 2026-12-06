@@ -163,13 +163,18 @@ impl Catalog {
         }
     }
 
-    fn client(&self) -> Result<Client> {
+    fn account_client(&self) -> (Option<Client>, bool) {
         let mut state = self.state.lock().unwrap();
         state.poll(self.store.as_ref());
-        state
-            .account
-            .as_ref()
-            .map(|account| account.client.clone())
+        (
+            state.account.as_ref().map(|account| account.client.clone()),
+            state.pending.is_some(),
+        )
+    }
+
+    fn client(&self) -> Result<Client> {
+        self.account_client()
+            .0
             .ok_or_else(|| "Sign in to TONE3000 first.".into())
     }
 
@@ -209,12 +214,12 @@ impl Catalog {
             }
             (Method::Post, "/catalog/authorize") => {
                 let auth: Authorize = json_body(request)?;
-                let purpose = match auth.slot {
-                    Some(index) => BrowserPurpose::SelectTone(
-                        slot(index)?,
-                        architecture(auth.architecture.as_deref().unwrap_or_default())?,
+                let purpose = match (auth.slot, auth.architecture.as_deref()) {
+                    (None, None) => BrowserPurpose::SignIn,
+                    (index, version) => BrowserPurpose::SelectTone(
+                        index.map(slot).transpose()?,
+                        architecture(version.unwrap_or_default())?,
                     ),
-                    None => BrowserPurpose::SignIn,
                 };
                 let flow = BrowserFlow::begin(&self.key, purpose)?;
                 let url = flow.url.clone();
@@ -246,6 +251,13 @@ impl Catalog {
                 *state = State::default();
                 Ok(json!({}))
             }
+            (Method::Get, "/catalog/trending") => {
+                let (client, busy) = self.account_client();
+                match client {
+                    Some(client) => Ok(serde_json::to_value(client.trending()?)?),
+                    None => Ok(json!({"data": [], "busy": busy})),
+                }
+            }
             (Method::Get, "/catalog/feed") => {
                 let feed = match param("feed") {
                     "trending" => Feed::Trending,
@@ -255,11 +267,11 @@ impl Catalog {
                     "downloaded" => Feed::Downloaded,
                     _ => return Err("Unknown catalog feed".into()),
                 };
-                Ok(serde_json::to_value(self.client()?.feed(
-                    feed,
-                    page(),
-                    slot(param("slot").parse()?)?,
-                )?)?)
+                let scope = params
+                    .get("slot")
+                    .map(|value| slot(value.parse()?))
+                    .transpose()?;
+                Ok(serde_json::to_value(self.client()?.feed(feed, page(), scope)?)?)
             }
             (Method::Get, "/catalog/tone") => Ok(serde_json::to_value(
                 self.client()?.tone(param("id").parse()?)?,

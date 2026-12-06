@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import type { DragEvent } from "react";
 import { z } from "zod/mini";
-import { SLOTS, httpsUrl } from "./tone3000.ts";
-import { errorMessage, slotSchema, type Engine, type Slot } from "./types.ts";
+import { SLOTS } from "./tone3000.ts";
+import { errorMessage, slotSchema, type CaptureDestination, type Engine, type Perform, type Slot } from "./types.ts";
 
 const base = new URL("https://toanwood.com/starter-tones/");
 const maxCaptureBytes = 32 * 1024 * 1024;
@@ -9,9 +10,8 @@ const catalogSchema = z.object({
   tones: z.array(z.object({
     title: z.string(),
     slot: slotSchema,
-    creator: z.string(),
+    gear: z.optional(z.string()),
     license: z.string(),
-    source: z.optional(z.string()),
     variants: z.array(z.object({
       name: z.string(),
       sha256: z.string().check(z.regex(/^[0-9a-f]{64}$/)),
@@ -20,9 +20,22 @@ const catalogSchema = z.object({
 });
 type StarterTone = z.infer<typeof catalogSchema>["tones"][number];
 type CatalogState = { kind: "loading" } | { kind: "ready"; tones: StarterTone[] } | { kind: "error"; message: string };
+export type CaptureChoice = { title: string; slot: 1 | 2 | 3; starterVariant?: string; load(signal: AbortSignal): Promise<File> };
+export const CAPTURE_DRAG_TYPE = "application/x-toanwood-capture";
+export const starterNamName = "Starter Overdrive";
+
+export async function loadStarterNam(signal?: AbortSignal) {
+  const response = await fetch("./starter-overdrive.nam", { signal: signal ?? null });
+  if (!response.ok) throw new Error("The starter NAM could not load.");
+  return new File([await response.blob()], `${starterNamName}.nam`);
+}
 
 async function getCatalog(signal: AbortSignal) {
-  const response = await fetch(new URL("catalog.json", base), { credentials: "omit", signal });
+  const remote = new URL("catalog.json", base);
+  const local = new URL("./starter-tones/catalog.json", import.meta.url);
+  const options = { credentials: "omit" as const, signal };
+  let response = await fetch(local, options);
+  if (response.status === 404 && local.href !== remote.href) response = await fetch(remote, options);
   if (!response.ok) throw new Error("Starter tones are unavailable right now.");
   const body: unknown = await response.json();
   const catalog = catalogSchema.safeParse(body);
@@ -43,94 +56,160 @@ async function getFile(tone: StarterTone, variant: StarterTone["variants"][numbe
   return new File([contents], `${variant.name}.${extension}`, { type: "application/octet-stream" });
 }
 
-function StarterRow({ tone, busy, choose }: {
-  tone: StarterTone; busy: boolean; choose(tone: StarterTone, variant: StarterTone["variants"][number]): void;
-}) {
-  const [selected, setSelected] = useState(0);
-  const source = httpsUrl(tone.source);
-  const variant = tone.variants[selected];
-  return <li className="catalog-variant">
-    <div className="catalog-tone-info">
-      <strong>{tone.title}</strong>
-      {(tone.creator || tone.license) && <span className="catalog-meta">
-        {source ? <a href={source} target="_blank" rel="noreferrer">{tone.creator}</a> : tone.creator}
-        {tone.creator && tone.license && " · "}{tone.license}
-      </span>}
-    </div>
-    <div className="catalog-actions">
-      {tone.variants.length > 1 && <select className="catalog-variant-picker" aria-label={`Variant of ${tone.title}`}
-        value={selected} disabled={busy} onChange={event => setSelected(Number(event.target.value))}>
-        {tone.variants.map((model, index) => <option key={model.sha256} value={index}>{model.name}</option>)}
-      </select>}
-      <button type="button" disabled={busy || !variant} aria-label={`Select ${tone.title}`}
-        onClick={() => { if (variant) choose(tone, variant); }}>Select</button>
-    </div>
-  </li>;
-}
-
-export function StarterTones({ engine, slot, onClose }: { engine: Engine; slot: Slot; onClose(): void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const active = useRef<AbortController | null>(null);
-  const target = useRef(engine.store.get());
+export function useStarterCatalog() {
   const [catalog, setCatalog] = useState<CatalogState>({ kind: "loading" });
-  const [filter, setFilter] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState("");
   const [attempt, setAttempt] = useState(0);
-
-  useEffect(() => { dialog.current?.showModal(); }, []);
   useEffect(() => {
     const request = new AbortController();
-    active.current = request;
     setCatalog({ kind: "loading" });
-    void getCatalog(request.signal).then(loaded => {
-      if (request.signal.aborted) return;
-      setCatalog({ kind: "ready", tones: loaded.filter(tone => tone.slot === slot) });
+    void getCatalog(request.signal).then(tones => {
+      if (!request.signal.aborted) setCatalog({ kind: "ready", tones });
     }).catch((error: unknown) => {
       if (!request.signal.aborted) setCatalog({ kind: "error", message: errorMessage(error) });
     });
-    return () => active.current?.abort();
-  }, [slot, attempt]);
+    return () => request.abort();
+  }, [attempt]);
+  return { catalog, retry: () => setAttempt(value => value + 1) };
+}
 
-  async function choose(tone: StarterTone, variant: StarterTone["variants"][number]) {
-    if (busy) return;
+function matches(tone: StarterTone, query: string) {
+  return !query || [tone.title, ...tone.variants.map(variant => variant.name)].some(value => value.toLowerCase().includes(query));
+}
+
+function variantLabel(title: string, name: string) {
+  if (!name.startsWith(title)) return name;
+  const suffix = name.slice(title.length).match(/^\s+[-–—]\s+(.+)$/)?.[1];
+  return suffix ?? name;
+}
+
+type UseCapture = { busy: boolean; add(choice: CaptureChoice): void; drag(choice: CaptureChoice, event: DragEvent<HTMLButtonElement>): void; endDrag(): void };
+
+function CaptureButton({ choice, busy, add, drag, endDrag }: UseCapture & { choice: CaptureChoice }) {
+  return <button type="button" disabled={busy} draggable={!busy} className="nam-tone-button"
+    onClick={() => add(choice)} onDragStart={event => drag(choice, event)} onDragEnd={endDrag}
+    aria-label={`Add ${choice.title}`}><span>{choice.title}</span><span aria-hidden="true">+</span></button>;
+}
+
+function CaptureRow({ tone, ...actions }: UseCapture & { tone: StarterTone }) {
+  const [variant] = tone.variants;
+  if (!variant) return null;
+  const slot = tone.slot === 0 ? 1 : tone.slot;
+  return <li className="nam-tone">
+    <CaptureButton {...actions} choice={{ title: tone.title, slot, starterVariant: variant.sha256,
+      load: signal => getFile(tone, variant, signal) }} />
+    {tone.license && <span className="nam-credit">{tone.license}</span>}
+  </li>;
+}
+
+const namGroups = ["Amp with Cab", "Pedal", "Amp", "Outboard", "Studio", "Other"];
+function namGroup(tone: StarterTone) {
+  const gear = tone.gear?.replaceAll("-", "_");
+  switch (gear) {
+    case "amp": return "Amp";
+    case "amp_cab": case "full_rig": return "Amp with Cab";
+    case "pedal": return "Pedal";
+    case "outboard": return "Outboard";
+    case "studio": return "Studio";
+    case undefined: return tone.slot === 0 ? "Pedal" : "Amp";
+    case "": return "Other";
+    default: return gear.charAt(0).toUpperCase() + gear.slice(1);
+  }
+}
+
+export function CaptureLibrary({ query, catalog, retry, ...actions }: UseCapture & {
+  query: string; catalog: CatalogState; retry(): void;
+}) {
+  const tones = catalog.kind === "ready" ? catalog.tones : [];
+  const matchGroup = (group: string) => `nam ${group === "Amp" ? "Amps" : group}`.toLowerCase().includes(query);
+  const showBundled = matchGroup("Amp with Cab") || starterNamName.toLowerCase().includes(query);
+  const groups = new Map<string, StarterTone[]>();
+  for (const tone of tones) {
+    if (tone.slot >= 2) continue;
+    const group = namGroup(tone);
+    if (!matchGroup(group) && !matches(tone, query)) continue;
+    const entries = groups.get(group) ?? [];
+    entries.push(tone);
+    groups.set(group, entries);
+  }
+  const allGroups = new Set([...namGroups, ...groups.keys()]);
+  const visibleNam = showBundled || groups.size > 0;
+  const sorted = (list: StarterTone[]) => list.toSorted((a, b) => a.title.localeCompare(b.title));
+  const irGroups = ([2, 3] as const).flatMap(slot => {
+    const title = slot === 2 ? "Cabinet" : "Reverb";
+    const matchingType = `${title} IR`.toLowerCase().includes(query);
+    const entries = tones.filter(tone => tone.slot === slot && (matchingType || matches(tone, query)));
+    return matchingType || entries.length ? [{ slot, title, entries }] : [];
+  });
+  return <>
+    {visibleNam && <section className="capture-library" aria-labelledby="nam-library-title">
+    <h3 id="nam-library-title">NAM</h3>
+    {[...allGroups].map(group => {
+      const entries = groups.get(group) ?? [];
+      const bundled = group === "Amp with Cab" && showBundled;
+      if (!entries.length && !bundled) return null;
+      return <details className="capture-subgroup" key={group} open={query.length > 0 || undefined}>
+        <summary>{group === "Amp" ? "Amps" : group}</summary>
+        <ul className="nam-tone-list">
+          {bundled && <li className="nam-tone"><CaptureButton {...actions}
+            choice={{ title: starterNamName, slot: 1, load: loadStarterNam }} /></li>}
+          {sorted(entries).map(tone => <CaptureRow key={tone.variants[0]?.sha256} tone={tone} {...actions} />)}
+        </ul>
+      </details>;
+    })}
+    </section>}
+    {irGroups.length > 0 && <section className="capture-library" aria-labelledby="ir-library-title">
+      <h3 id="ir-library-title">IR</h3>
+      {irGroups.map(({ slot, title, entries }) => <details className="capture-subgroup" key={slot} open={query.length > 0 || undefined}>
+        <summary>{title}</summary>
+        {entries.length > 0 ? <ul className="nam-tone-list">
+          {sorted(entries).map(tone => <CaptureRow key={tone.variants[0]?.sha256} tone={tone} {...actions} />)}
+        </ul> : catalog.kind === "ready" && <p className="stage-note">Add an IR with Import IR or TONE3000.</p>}
+      </details>)}
+    </section>}
+    {catalog.kind === "loading" && <p className="stage-note" role="status">Loading starter captures…</p>}
+    {catalog.kind === "error" && <p className="stage-note" role="status">{catalog.message} <button type="button" onClick={retry}>Retry</button></p>}
+  </>;
+}
+
+export function findStarterTone(catalog: CatalogState, slot: Slot, sha256: string | undefined) {
+  if (!sha256 || catalog.kind !== "ready") return undefined;
+  return catalog.tones.find(tone => (slot < 2 ? tone.slot < 2 : tone.slot === slot) && tone.variants.some(variant => variant.sha256 === sha256));
+}
+
+export function StarterVariantSelect({ engine, target, tone, slot, sha256, disabled, perform }: {
+  engine: Engine; target: CaptureDestination; tone: StarterTone; slot: Slot; sha256: string; disabled: boolean; perform: Perform;
+}) {
+  const [loading, setLoading] = useState(false);
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), []);
+  if (tone.variants.length < 2) return null;
+
+  return <label>Variant <select value={sha256} disabled={disabled || loading} onChange={event => {
+    const variant = tone.variants.find(model => model.sha256 === event.target.value);
+    if (active.current || !variant || variant.sha256 === sha256) return;
     const request = new AbortController();
     active.current = request;
-    setBusy(true);
-    setStatus(`Loading ${variant.name}…`);
-    try {
-      const file = await getFile(tone, variant, request.signal);
-      await engine.importFile(slot, file, target.current, request.signal);
-      if (!request.signal.aborted) onClose();
-    } catch (error) {
-      if (!request.signal.aborted) setStatus(errorMessage(error));
-    } finally {
-      if (!request.signal.aborted) setBusy(false);
-    }
-  }
-
-  const query = filter.trim().toLowerCase();
-  const tones = catalog.kind === "ready" ? catalog.tones : [];
-  const visible = tones.filter(tone => !query || [tone.title, ...tone.variants.map(variant => variant.name)]
-    .some(value => value.toLowerCase().includes(query)));
-  const message = catalog.kind === "loading" ? "Loading starter tones…"
-    : catalog.kind === "error" ? catalog.message
-    : status || (!tones.length ? "No starter tones for this slot yet." : !visible.length ? "No matching tones." : "");
-  return <dialog ref={dialog} className="catalog" aria-labelledby="starter-title" onCancel={event => {
-    event.preventDefault(); onClose();
+    setLoading(true);
+    void perform(async () => {
+      try {
+        const file = await getFile(tone, variant, request.signal);
+        const current = engine.store.get();
+        const graph = current.graph;
+        const node = graph.nodes.find(node => node.id === target.node);
+        if (current.preset !== target.preset || current.scene !== target.scene || node?.starterVariant !== sha256) {
+          throw new Error("The selected capture changed while downloading its variant.");
+        }
+        await engine.importFile(slot, file, { ...target, keep_size: slot < 2,
+          graph: { ...graph, nodes: graph.nodes.map(n => n === node ? { ...n, starterVariant: variant.sha256 } : n) },
+          expected_revision: current.kind === "native" ? current.rig_revision : undefined }, request.signal);
+      } catch (error) {
+        if (!request.signal.aborted) throw error;
+      } finally {
+        active.current = null;
+        if (!request.signal.aborted) setLoading(false);
+      }
+    });
   }}>
-    <header className="catalog-head">
-      <h2 id="starter-title">{SLOTS[slot].label} · Starter tones</h2>
-      <button type="button" autoFocus onClick={onClose}>Close</button>
-    </header>
-    {tones.length > 0 && <>
-      <div className="catalog-filters">
-        <label>Search starter tones <input type="search" value={filter} onChange={event => setFilter(event.target.value)} /></label>
-      </div>
-      <ul className="catalog-list">{visible.map(tone => <StarterRow key={`${tone.title}:${tone.creator}`}
-        tone={tone} busy={busy} choose={(entry, variant) => { void choose(entry, variant); }} />)}</ul>
-    </>}
-    <p id="catalog-status" role="status">{message}</p>
-    {catalog.kind === "error" && <button type="button" onClick={() => setAttempt(value => value + 1)}>Retry</button>}
-  </dialog>;
+    {tone.variants.map(model => <option key={model.sha256} value={model.sha256}>{variantLabel(tone.title, model.name)}</option>)}
+  </select></label>;
 }

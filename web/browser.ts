@@ -3,10 +3,11 @@ import { openInput, releaseInput, createInputMeters, type OpenInput } from "./in
 import { loadRig, saveRig } from "./storage.ts";
 import { createStore } from "./store.ts";
 import { browserCatalog } from "./tone3000.ts";
+import { audioGraphKey, definition, directGraph, INPUT, OUTPUT, wire } from "./effect-graph.ts";
 
 import {
   configSchema, defaultConfig, errorMessage, workletStatusSchema,
-  type AudioConfig, type BrowserCapture, type BrowserDiagnostics, type BrowserEngine, type BrowserEngineState, type BrowserRig, type BrowserTelemetry, type Slot,
+  type AudioConfig, type BrowserCapture, type BrowserDiagnostics, type BrowserEngine, type BrowserEngineState, type BrowserRig, type BrowserTelemetry, type BrowserWorkspace, type CaptureDestination, type Slot, type Target,
 } from "./types.ts";
 import { BLOCK, type WorkletOptions } from "./worklet-types.ts";
 
@@ -35,8 +36,6 @@ interface Playback extends RoutedAudio {
 const SAMPLE_RATE = 48000;
 const CROSSFADE_SECONDS = 0.015;
 const storageKey = "toanwood.audio";
-const names = ["Dry", "Clean", "Crunch", "Room"];
-const ampModes = { unknown: 0, head: 1, amp_and_cab: 2 } as const;
 let compiledModule: Promise<WebAssembly.Module> | undefined;
 
 function getModule() {
@@ -148,6 +147,19 @@ async function detectNamSize(capture: BrowserCapture | null): Promise<BrowserCap
   return { ...capture, size: null };
 }
 
+async function starterWorkspace(): Promise<BrowserWorkspace> {
+  const filename = "starter-overdrive.nam";
+  const response = await fetch(`./${filename}`);
+  if (!response.ok) throw new Error("The starter NAM could not load.");
+  const file = new File([await response.blob()], filename);
+  const name = "Starter Overdrive";
+  const amp = "starter-amp";
+  const graph = directGraph();
+  graph.nodes.push({ id: amp, type: "nam", label: name, enabled: true, params: {} });
+  graph.edges = [wire(INPUT, amp), wire(amp, OUTPUT)];
+  return { preset: 0, rigs: [{ name, graph, captures: { [amp]: { name, file, size: null } } }] };
+}
+
 export function createBrowserEngine(
   storage: { load: typeof loadRig; save: typeof saveRig } = { load: loadRig, save: saveRig },
 ): BrowserEngine {
@@ -169,16 +181,22 @@ export function createBrowserEngine(
     channel: settings.channel !== undefined && Number.isInteger(settings.channel) ? Math.min(31, Math.max(0, settings.channel)) : 0,
     buffer_frames: buffers[settings.buffer ?? "128"],
   };
+  const initial: BrowserRig = { name: "Rig 1", graph: directGraph(), captures: {} };
+  let workspace: BrowserWorkspace = { preset: 0, rigs: [initial] };
+  function activeRig(state = workspace) {
+    const active = state.rigs[state.preset];
+    if (!active) throw new Error("The selected rig does not exist.");
+    return active;
+  }
   const store = createStore<BrowserEngineState>({
     kind: "browser", config, levels: { input_db: settings.trim ?? 0, output_db: settings.level ?? -12, muted: false },
-    rigs: names.map(name => ({ name, scenes: [] })), preset: 1, scene: 0, captures: [null, null, null, null],
-    standard_chain: true, busy: true, playing: false, status: "Opening audio…", outputs: [],
+    rigs: [{ name: initial.name, scenes: [] }], preset: 0, scene: 0, graph: initial.graph, graph_captures: {},
+    busy: true, playing: false, status: "Opening audio…", outputs: [],
     storage_error: settingsError,
     outputSupported: typeof globalThis.AudioContext?.prototype.setSinkId === "function",
   });
   const telemetry = createStore<BrowserTelemetry>({ kind: "browser", inputs: [], diagnostics: null });
   const media = navigator.mediaDevices;
-  let rig: BrowserRig = { preset: 1, captures: [null, null, null, null], ampMode: 0, mix: 22 };
   let session: Playback | undefined;
   let opening: Promise<void> | undefined;
   let openingContext: AudioContext | undefined;
@@ -192,11 +210,16 @@ export function createBrowserEngine(
   });
 
   function publishRig() {
+    const rig = activeRig();
+    const captures = Object.fromEntries(rig.graph.nodes.flatMap(node => {
+      const capture = rig.captures[node.id];
+      if (!capture) return [];
+      const size = capture.size ? node.params.namSize === 0 ? "lite" as const : "full" as const : null;
+      return [[node.id, { name: capture.name, source: capture.source, size }]];
+    }));
     store.set({
-      preset: rig.preset, captures: rig.captures,
-      amp_kind: rig.ampMode === 1 ? "head" : rig.ampMode === 2 ? "amp_and_cab" : undefined,
-      stock_amp: [null, "Clean shaping", "Crunch shaping", "Clean shaping"][rig.preset],
-      stock_room: rig.preset === 3, reverb_mix: rig.mix / 100,
+      preset: workspace.preset, graph: rig.graph, graph_captures: captures,
+      rigs: workspace.rigs.map(({ name }) => ({ name, scenes: [] })),
     });
   }
 
@@ -215,7 +238,7 @@ export function createBrowserEngine(
 
   async function persistRig() {
     try {
-      await storage.save(rig);
+      await storage.save(workspace);
       rigError = null;
     } catch (error) {
       rigError = `Could not save this rig. ${errorMessage(error)}`;
@@ -246,18 +269,17 @@ export function createBrowserEngine(
 
   async function prepareVoice(audio: RoutedAudio, nextRig: BrowserRig, signal?: AbortSignal): Promise<Voice> {
     const [module, captures] = await Promise.all([
-      getModule(), Promise.all(nextRig.captures.map(capture => capture?.file.arrayBuffer() ?? null)),
+      getModule(), Promise.all(nextRig.graph.nodes.map(node => nextRig.captures[node.id]?.file.arrayBuffer() ?? null)),
     ]);
     const parameterData = parameterValues();
     const processorOptions: WorkletOptions = {
-      module, captures, lite: nextRig.captures.map(capture => capture?.size === "lite"),
-      preset: nextRig.preset, ampMode: nextRig.ampMode, mix: nextRig.mix / 100, ...parameterData,
+      module, captures, graph: new TextEncoder().encode(JSON.stringify(nextRig.graph)).buffer, ...parameterData,
     };
     signal?.throwIfAborted();
     const node = new AudioWorkletNode(audio.context, "toanwood", {
       numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
       channelCount: 1, channelCountMode: "explicit", channelInterpretation: "discrete",
-      processorOptions, parameterData: { ...parameterData, reverbMix: nextRig.mix / 100 },
+      processorOptions, parameterData,
     });
     try {
       await waitForGraph(node, signal);
@@ -318,7 +340,7 @@ export function createBrowserEngine(
       await context.resume();
       if (typeof options.sinkId === "string" && context.sinkId !== options.sinkId) await context.setSinkId(options.sinkId);
       await context.audioWorklet.addModule("./worklet.js");
-      const ready = Object.assign(audio, { voice: await prepareVoice(audio, rig) });
+      const ready = Object.assign(audio, { voice: await prepareVoice(audio, activeRig()) });
       attachVoice(ready, ready.voice, 0);
       if (input.track.readyState !== "live") throw new Error("The guitar input disconnected.");
       return ready;
@@ -431,11 +453,11 @@ export function createBrowserEngine(
     meters.draw();
   }
 
-  async function changeRig(next: BrowserRig, signal?: AbortSignal) {
+  async function changeWorkspace(next: BrowserWorkspace, graphChanged: boolean, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const audio = session;
-    if (audio) {
-      const voice = await prepareVoice(audio, next, signal);
+    if (audio && graphChanged) {
+      const voice = await prepareVoice(audio, activeRig(next), signal);
       if (closed || session !== audio || signal?.aborted) {
         voice.node.port.postMessage("dispose");
         voice.node.port.close();
@@ -449,9 +471,14 @@ export function createBrowserEngine(
       await afterFade();
       disconnectVoice(audio, previous);
     }
-    rig = next;
-    publishRig();
+    workspace = next;
     await persistRig();
+    if (!closed) publishRig();
+  }
+
+  function changeRig(next: BrowserRig, graphChanged: boolean, signal?: AbortSignal) {
+    const rigs = workspace.rigs.with(workspace.preset, next);
+    return changeWorkspace({ ...workspace, rigs }, graphChanged, signal);
   }
 
   async function edit(task: () => Promise<void>) {
@@ -464,22 +491,30 @@ export function createBrowserEngine(
     }
   }
 
-  function capture(slot: Slot, included: BrowserCapture | null, signal?: AbortSignal, keepSettings = false) {
+  function checkTarget(target: Target) {
+    if (target.preset !== workspace.preset || target.scene !== 0) throw new Error("The selected rig changed.");
+  }
+
+  function capture(slot: Slot, target: Target & { graph?: CaptureDestination["graph"] }, included: BrowserCapture | null, signal?: AbortSignal, keepSettings = false) {
     if (included && (included.file.size === 0 || included.file.size > 32 * 1024 * 1024)) {
       throw new Error("Choose a capture between 1 byte and 32 MiB.");
     }
     return edit(async () => {
+      checkTarget(target);
+      const rig = activeRig();
+      const destination = target.graph ?? rig.graph;
+      const node = destination.nodes.find(node => node.id === target.node);
+      if (!node || definition(node)?.slot !== slot) throw new Error("The capture effect no longer exists.");
       rigGeneration++;
-      const captures: BrowserRig["captures"] = [...rig.captures];
+      const kept = new Set(destination.nodes.map(node => node.id));
+      const captures = Object.fromEntries(Object.entries(rig.captures).filter(([id]) => kept.has(id)));
       const model = slot < 2 ? await detectNamSize(included) : included;
-      if (model?.size && keepSettings && captures[slot]?.size === "lite") model.size = "lite";
-      captures[slot] = model;
-      const gear = model?.source?.gear;
-      let ampMode = rig.ampMode;
-      if (slot === 1 && !keepSettings) {
-        ampMode = gear === "amp" ? 1 : gear === "amp-cab" || gear === "full-rig" ? 2 : 0;
-      }
-      await changeRig({ ...rig, captures, ampMode }, signal);
+      if (model) captures[node.id] = model;
+      else delete captures[node.id];
+      const params = { ...node.params };
+      if (!keepSettings || !model?.size) delete params.namSize;
+      const graph = { ...destination, nodes: destination.nodes.map(n => n.id === node.id ? { ...n, params } : n) };
+      await changeRig({ ...rig, captures, graph }, true, signal);
     });
   }
 
@@ -490,9 +525,17 @@ export function createBrowserEngine(
     catalog: browserCatalog,
     async start() {
       try {
-        rig = await storage.load() ?? rig;
-        const [pedal, amp] = await Promise.all([detectNamSize(rig.captures[0]), detectNamSize(rig.captures[1])]);
-        rig = { ...rig, captures: [pedal, amp, rig.captures[2], rig.captures[3]] };
+        const saved = await storage.load();
+        if (saved) {
+          activeRig(saved);
+          workspace = saved;
+        } else if (!closed) {
+          workspace = await starterWorkspace().catch(() => {
+            rigError = "The starter NAM could not load.";
+            store.set({ storage_error: rigError });
+            return workspace;
+          });
+        }
       } catch (error) {
         rigError = `Could not restore the saved rig. ${errorMessage(error)}`;
         store.set({ storage_error: rigError });
@@ -532,31 +575,37 @@ export function createBrowserEngine(
           if (!session) void startAudio();
           break;
         case "rig": await edit(() => {
+          if (action.scene !== 0 || !workspace.rigs[action.preset]) throw new Error("The selected rig does not exist.");
           rigGeneration++;
-          return changeRig({ ...rig, preset: action.preset });
+          return changeWorkspace({ ...workspace, preset: action.preset }, action.preset !== workspace.preset);
         }); break;
-        case "amp_kind": await edit(() => changeRig({ ...rig, ampMode: ampModes[action.kind] })); break;
-        case "nam_size": await edit(() => {
-          const capture = rig.captures[action.slot];
-          if (action.preset !== rig.preset || action.scene !== 0 || !capture?.size) {
-            throw new Error("This capture has a fixed NAM size.");
-          }
-          if (capture.size === action.size) return Promise.resolve();
+        case "copy": await edit(() => {
+          const source = workspace.rigs[action.preset];
+          if (!source) throw new Error("The selected rig does not exist.");
           rigGeneration++;
-          const captures: BrowserRig["captures"] = [...rig.captures];
-          captures[action.slot] = { ...capture, size: action.size };
-          return changeRig({ ...rig, captures });
+          const base = `${source.name} copy`;
+          let name = base, number = 2;
+          while (workspace.rigs.some(rig => rig.name.toLowerCase() === name.toLowerCase())) name = `${base} ${number++}`;
+          const rigs = [...workspace.rigs, { ...source, name }];
+          return changeWorkspace({ rigs, preset: rigs.length - 1 }, action.preset !== workspace.preset);
         }); break;
-        case "reverb_mix": await edit(async () => {
-          rig = { ...rig, mix: action.mix * 100 };
-          if (session) {
-            const mix = session.voice.node.parameters.get("reverbMix");
-            if (mix) mix.value = action.mix;
-          }
-          publishRig();
-          await persistRig();
+        case "rename": await edit(() => {
+          const rig = workspace.rigs[action.preset];
+          const name = action.name.trim();
+          if (!rig || !name || name.length > 80) throw new Error("Enter a rig name between 1 and 80 characters.");
+          if (workspace.rigs.some((rig, index) => index !== action.preset && rig.name.toLowerCase() === name.toLowerCase())) throw new Error("That rig name is already in use.");
+          return changeWorkspace({ ...workspace, rigs: workspace.rigs.with(action.preset, { ...rig, name }) }, false);
         }); break;
-        case "clear": await capture(action.slot, null); break;
+        case "graph": await edit(() => {
+          checkTarget(action);
+          const rig = activeRig();
+          const changed = audioGraphKey(rig.graph) !== audioGraphKey(action.graph);
+          const captures = Object.fromEntries(Object.entries(rig.captures).filter(([id]) =>
+            action.graph.nodes.some(node => node.id === id && rig.graph.nodes.some(old => old.id === id && old.type === node.type))));
+          if (changed) rigGeneration++;
+          return changeRig({ ...rig, graph: action.graph, captures }, changed);
+        }); break;
+        case "clear": await capture(action.slot, action, null); break;
       }
     },
     retryStorage() {
@@ -567,19 +616,18 @@ export function createBrowserEngine(
     },
     importFile(slot, file, target, signal) {
       signal?.throwIfAborted();
-      if (target && target.preset !== rig.preset) throw new Error("The selected rig changed.");
-      return capture(slot, { file, name: file.name }, signal);
+      return capture(slot, target, { file, name: file.name }, signal, target.keep_size);
     },
     async applyTone(slot, tone, model, target, signal, expectedModel) {
-      if (target.preset !== rig.preset) return;
-      const source = rig.captures[slot]?.source;
+      checkTarget(target);
+      const source = target.node ? activeRig().captures[target.node]?.source : null;
       if (expectedModel !== undefined && (source?.toneId !== tone.id || source.modelId !== expectedModel)) {
         throw new Error("The capture changed before its variant could be downloaded.");
       }
       const generation = ++rigGeneration;
       const included = await browserCatalog.download(tone, model, signal);
       if (closed || signal.aborted || rigGeneration !== generation) return;
-      await capture(slot, included, signal, expectedModel !== undefined);
+      await capture(slot, target, included, signal, expectedModel !== undefined);
     },
   };
 }

@@ -1,6 +1,7 @@
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { homedir } from "node:os";
 import { extname, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -19,6 +20,7 @@ const host = values.host;
 const contentTypes: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8", ".wasm": "application/wasm", ".png": "image/png",
+  ".json": "application/json",
 };
 
 function fail(response: ServerResponse, status: number) {
@@ -30,10 +32,14 @@ async function serve(request: IncomingMessage, response: ServerResponse) {
   if (request.method !== "GET" && request.method !== "HEAD") return fail(response, 405);
   const url = new URL(request.url ?? "/", "http://localhost");
   const pathname = decodeURIComponent(url.pathname);
-  const file = resolve(root, "." + (pathname === "/" ? "/index.html" : pathname));
+  let file = resolve(root, "." + (pathname === "/" ? "/index.html" : pathname));
   const destination = relative(root, file);
   if (destination === ".." || destination.startsWith(".." + sep)) return fail(response, 404);
-  const info = await stat(file).catch(() => null);
+  let info = await stat(file).catch(() => null);
+  if (!info && pathname === "/starter-tones/catalog.json") {
+    file = resolve(process.env.XDG_DATA_HOME || resolve(homedir(), ".local/share"), "toanwood/starter-catalog.json");
+    info = await stat(file).catch(() => null);
+  }
   if (!info?.isFile()) return fail(response, 404);
   response.writeHead(200, {
     "Content-Type": contentTypes[extname(file)] ?? "application/octet-stream",

@@ -27,18 +27,17 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use toanwood::{
     Result,
     audio::{self, Config, scan},
-    preset::{
-        CaptureImport, CaptureSource, IrImport, Library, NamImport, NamKind, NamSize, RigSlot,
-    },
+    graph::Graph,
+    preset::{CaptureImport, CaptureSource, IrImport, NamImport, RigSlot, SignalGraph},
 };
 use url::Url;
 
 const API: &str = "/api/v1";
 const CAPTURE_LIMIT: usize = 32 * 1024 * 1024;
-const JSON_LIMIT: usize = 16 * 1024;
+const JSON_LIMIT: usize = 256 * 1024;
 const POLL: Duration = Duration::from_millis(40);
 const SLOTS: [RigSlot; 4] = [
-    RigSlot::Pedal,
+    RigSlot::Amp,
     RigSlot::Amp,
     RigSlot::Cabinet,
     RigSlot::Reverb,
@@ -73,15 +72,20 @@ struct Native {
     search_status: Option<String>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Deserialize)]
 struct Target {
     preset: usize,
     scene: usize,
     slot: usize,
+    node: String,
+    graph: Option<SignalGraph>,
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    keep_size: bool,
 }
 
 impl Target {
-    fn slot(self) -> Result<RigSlot> {
+    fn slot(&self) -> Result<RigSlot> {
         SLOTS
             .get(self.slot)
             .copied()
@@ -113,19 +117,14 @@ enum Action {
         preset: usize,
         name: String,
     },
+    Graph {
+        preset: usize,
+        scene: usize,
+        graph: SignalGraph,
+    },
     Clear {
         #[serde(flatten)]
         target: Target,
-    },
-    AmpKind {
-        preset: usize,
-        scene: usize,
-        kind: NamKind,
-    },
-    NamSize {
-        #[serde(flatten)]
-        target: Target,
-        size: NamSize,
     },
     ReverbMix {
         preset: usize,
@@ -195,76 +194,55 @@ impl Native {
         }
     }
 
-    fn edit_rig(
+    fn edit_graph_capture(
         &mut self,
         target: Target,
-        edit: impl FnOnce(&mut Library, RigSlot) -> Result<()>,
+        capture: Option<CaptureImport>,
+        source: Option<CaptureSource>,
+        expected: Option<u64>,
     ) -> Result<()> {
         let slot = target.slot()?;
-        let selected = (self.setup.preset, self.setup.scene) == (target.preset, target.scene);
-        let library = Arc::make_mut(&mut self.setup.session.library);
-        library.graph(target.preset, target.scene)?;
-        edit(library, slot)?;
-        self.pending |= selected && self.play;
+        let library = &mut self.setup.session.library;
+        let mut candidate = (**library).clone();
+        if let Some(graph) = target.graph {
+            if target
+                .expected_revision
+                .is_some_and(|revision| revision != library.revision(target.preset, target.scene))
+            {
+                return Err("The graph changed before the capture could be placed".into());
+            }
+            candidate.replace_graph(target.preset, target.scene, graph)?;
+        }
+        let node = candidate
+            .graph(target.preset, target.scene)?
+            .nodes
+            .iter()
+            .find(|node| node.id == target.node && node.capture_slot() == Some(slot))
+            .ok_or("The capture effect no longer exists")?;
+        if let Some(expected) = expected {
+            let previous = candidate.node_capture(node).and_then(|(_, source)| source);
+            if !previous.is_some_and(|old| {
+                source
+                    .as_ref()
+                    .is_some_and(|new| old.tone_id == new.tone_id)
+                    && old.model.as_ref().is_some_and(|model| model.id == expected)
+            }) {
+                return Err("The capture changed while its variant was downloading".into());
+            }
+        }
+        candidate.set_node_capture(
+            target.preset,
+            target.scene,
+            &target.node,
+            capture,
+            source,
+            expected.is_some() || target.keep_size,
+        )?;
+        Graph::new_mono_input(candidate.graph(target.preset, target.scene)?, &candidate)?;
+        *library = Arc::new(candidate);
+        self.pending |=
+            self.play && (target.preset, target.scene) == (self.setup.preset, self.setup.scene);
         Ok(())
-    }
-
-    fn install(
-        &mut self,
-        target: Target,
-        capture: CaptureImport,
-        source: Option<CaptureSource>,
-        expected_model: Option<u64>,
-    ) -> Result<()> {
-        self.edit_rig(target, |library, slot| {
-            let (size, amp_kind) = if let Some(expected) = expected_model {
-                let previous = library.capture_source(target.preset, target.scene, slot);
-                if !previous.is_some_and(|previous| {
-                    source
-                        .as_ref()
-                        .is_some_and(|source| previous.tone_id == source.tone_id)
-                        && previous
-                            .model
-                            .as_ref()
-                            .is_some_and(|model| model.id == expected)
-                }) {
-                    return Err("The capture changed while its variant was downloading".into());
-                }
-                let kind = if slot == RigSlot::Amp {
-                    library
-                        .nam_at(target.preset, target.scene, slot)
-                        .map(|(_, kind)| kind)
-                } else {
-                    None
-                };
-                (library.nam_size(target.preset, target.scene, slot), kind)
-            } else {
-                (None, None)
-            };
-            match capture {
-                CaptureImport::Nam(mut capture) => {
-                    if let Some(kind) = amp_kind {
-                        capture.kind = kind;
-                    }
-                    library.set_nam(target.preset, target.scene, slot, capture)?;
-                    if size == Some(NamSize::Lite)
-                        && library
-                            .nam_size(target.preset, target.scene, slot)
-                            .is_some()
-                    {
-                        library.set_nam_size(target.preset, target.scene, slot, NamSize::Lite)?;
-                    }
-                }
-                CaptureImport::Ir(capture) if slot.ir() == Some(capture.kind) => {
-                    library.set_ir(target.preset, target.scene, capture)?
-                }
-                CaptureImport::Ir(_) => return Err("This IR does not fit the selected slot".into()),
-            }
-            if let Some(source) = source {
-                library.set_capture_source(target.preset, target.scene, slot, source);
-            }
-            Ok(())
-        })
     }
 
     fn control(&mut self, action: Action) -> Result<()> {
@@ -324,27 +302,17 @@ impl Native {
             Action::Rename { preset, name } => {
                 Arc::make_mut(&mut setup.session.library).rename_rig(preset, &name)?
             }
-            Action::Clear { target } => self.edit_rig(target, |l, slot| match slot.ir() {
-                Some(kind) => l.clear_ir(target.preset, target.scene, kind),
-                None => l.clear_nam(target.preset, target.scene, slot),
-            })?,
-            Action::AmpKind {
+            Action::Graph {
                 preset,
                 scene,
-                kind,
+                graph,
             } => {
-                self.edit_rig(
-                    Target {
-                        preset,
-                        scene,
-                        slot: 1,
-                    },
-                    |l, _| l.set_amp_kind(preset, scene, kind),
-                )?;
+                let changed = Arc::make_mut(&mut setup.session.library)
+                    .replace_graph(preset, scene, graph)?;
+                self.pending |=
+                    changed && self.play && (preset, scene) == (setup.preset, setup.scene);
             }
-            Action::NamSize { target, size } => self.edit_rig(target, |library, slot| {
-                library.set_nam_size(target.preset, target.scene, slot, size)
-            })?,
+            Action::Clear { target } => self.edit_graph_capture(target, None, None, None)?,
             Action::ReverbMix { preset, scene, mix } => {
                 if !(0.0..=1.0).contains(&mix) {
                     return Err("Reverb mix must be between zero and one".into());
@@ -416,33 +384,29 @@ impl Native {
         let racks = library.presets.iter().map(|rig| json!({
             "name": rig.name, "scenes": rig.scenes.iter().map(|s| &s.title).collect::<Vec<_>>()
         })).collect::<Vec<_>>();
-        let captures = SLOTS.map(|slot| {
-            let name = match slot.ir() {
-                Some(kind) => library.ir_name(*preset, *scene, kind),
-                None => library.nam_at(*preset, *scene, slot).map(|(name, _)| name),
-            };
-            name.map(|name| {
-                json!({
-                    "name": name,
-                    "size": library.nam_size(*preset, *scene, slot),
-                    "source": library.capture_source(*preset, *scene, slot),
-                })
-            })
-        });
         let analysis = &session.controls.analysis;
         let reading = analysis.reading();
+        let graph = library.graph(*preset, *scene).ok();
+        let graph_captures: serde_json::Map<String, Value> = graph
+            .into_iter()
+            .flat_map(|g| &g.nodes)
+            .filter_map(|node| {
+                library.node_capture(node).map(|(size, source)| {
+                    (
+                        node.id.clone(),
+                        json!({"name": node.label, "size": size, "source": source}),
+                    )
+                })
+            })
+            .collect();
         json!({
             "config": config, "backend": config.backend_name().ok(), "requested": self.play,
             "busy": session.busy() || self.pending, "playing": session.active.is_some(),
             "error": session.error, "storage_error": workspace.as_ref().and_then(|w| w.error.as_ref()).or(settings.error.as_ref()),
             "input_db": input_db, "output_db": output_db, "muted": session.controls.mute.load(Ordering::Relaxed),
-            "preset": preset, "scene": scene, "rigs": racks, "captures": captures,
+            "preset": preset, "scene": scene, "rigs": racks,
+            "graph": graph, "graph_captures": graph_captures,
             "rig_revision": library.revision(*preset, *scene),
-            "standard_chain": library.uses_standard_chain(*preset, *scene),
-            "amp_kind": library.nam_at(*preset, *scene, RigSlot::Amp).map(|(_, kind)| kind),
-            "stock_amp": library.stock_amp_label(*preset, *scene),
-            "stock_room": library.has_room(*preset, *scene),
-            "reverb_mix": library.reverb_mix(*preset, *scene),
             "meters": session.active.as_ref().map(|a| a.meters.snapshot()),
             "active_config": session.active.as_ref().map(|a| &a.config),
             "active_rig": session.active.as_ref().map(|a| json!({"preset":a.preset, "scene":a.scene, "revision":a.revision})),
@@ -475,6 +439,7 @@ impl Native {
 
 struct App {
     native: Mutex<Native>,
+    device_probe: Mutex<()>,
     catalog: Catalog,
     port: u16,
     origins: HashSet<String>,
@@ -518,11 +483,13 @@ fn embedded_asset(name: &str) -> Option<&'static [u8]> {
     files!(
         "index.html",
         "app.js",
+        "app.css",
         "pair.js",
         "tone3000-callback.js",
         "style.css",
         "worklet.js",
         "browser_dsp.wasm",
+        "starter-overdrive.nam",
         "tone3000-logo.png",
         "tone3000-callback.html",
         "LICENSE",
@@ -671,6 +638,14 @@ impl App {
                     )
                 }
             }
+            (&Method::Get, None) if path == "/starter-tones/catalog.json" => {
+                let index = BaseDirs::new()
+                    .map(|dirs| dirs.data_dir().join("toanwood/starter-catalog.json"));
+                match index.and_then(|path| fs::read(path).ok()) {
+                    Some(data) => bytes(200, "application/json", data),
+                    None => failure(404, "Starter tone index is unavailable."),
+                }
+            }
             (&Method::Get, None) => self.asset(if path == "/" {
                 "index.html"
             } else {
@@ -694,6 +669,7 @@ impl App {
             Some("css") => "text/css; charset=utf-8",
             Some("png") => "image/png",
             Some("wasm") => "application/wasm",
+            Some("nam") => "application/octet-stream",
             Some("LICENSE" | "md") => "text/plain; charset=utf-8",
             _ => return failure(404, "Not found"),
         };
@@ -732,6 +708,11 @@ impl App {
         match (method, path) {
             (Method::Get, "/state") => Ok(self.native.lock().unwrap().state()),
             (Method::Get, "/devices") => {
+                // A device backend can stall during enumeration. Leave other workers available.
+                let _probe = self
+                    .device_probe
+                    .try_lock()
+                    .map_err(|_| "Audio devices are already being checked")?;
                 let backend = if param("backend").is_empty() {
                     "default"
                 } else {
@@ -746,32 +727,62 @@ impl App {
                 Ok(native.state())
             }
             (Method::Post, "/capture") => {
+                let graph_bytes = params
+                    .get("graph_bytes")
+                    .map(|value| value.parse::<usize>())
+                    .transpose()?
+                    .unwrap_or(0);
+                if graph_bytes > JSON_LIMIT {
+                    return Err("Capture graph is too large".into());
+                }
+                let data = body(
+                    request,
+                    CAPTURE_LIMIT + graph_bytes,
+                    "application/octet-stream",
+                )?;
+                let (graph, data) = data
+                    .split_at_checked(graph_bytes)
+                    .ok_or("Missing capture graph")?;
                 let target = Target {
                     preset: param("preset").parse()?,
                     scene: param("scene").parse()?,
                     slot: param("slot").parse()?,
+                    node: params
+                        .get("node")
+                        .filter(|id| !id.is_empty())
+                        .ok_or("A capture needs a node")?
+                        .clone(),
+                    graph: if graph.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::from_slice(graph)?)
+                    },
+                    expected_revision: params
+                        .get("expected_revision")
+                        .map(|value| value.parse())
+                        .transpose()?,
+                    keep_size: param("keep_size") == "true",
                 };
                 let name = param("name");
                 if name.is_empty() || name.len() > 1024 {
                     return Err("A capture needs a file name".into());
                 }
-                let data = body(request, CAPTURE_LIMIT, "application/octet-stream")?;
                 let capture = if let Some(kind) = target.slot()?.ir() {
-                    CaptureImport::Ir(IrImport::read(name, kind, data.as_slice())?)
+                    CaptureImport::Ir(IrImport::read(name, kind, data)?)
                 } else {
-                    CaptureImport::Nam(NamImport::read(name, String::new(), data.as_slice())?)
+                    CaptureImport::Nam(NamImport::read(name, String::new(), data)?)
                 };
                 let mut native = self.native.lock().unwrap();
-                native.install(target, capture, None, None)?;
+                native.edit_graph_capture(target, Some(capture), None, None)?;
                 Ok(native.state())
             }
             (Method::Post, "/catalog/apply") => {
                 let requested: catalog::Apply = json_body(request)?;
                 let (capture, source) = self.catalog.download(&requested)?;
                 let mut native = self.native.lock().unwrap();
-                native.install(
+                native.edit_graph_capture(
                     requested.target,
-                    capture,
+                    Some(capture),
                     Some(source),
                     requested.expected_model,
                 )?;
@@ -907,6 +918,7 @@ pub fn run(mut setup: Setup, options: Options) -> Result<()> {
             reports: vec![],
             search_status: None,
         }),
+        device_probe: Mutex::new(()),
         catalog: Catalog::new(),
         port,
         origins: origins(port, options.extra_origins)?,

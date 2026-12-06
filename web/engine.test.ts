@@ -6,8 +6,40 @@ import { z } from "zod/mini";
 import { createBrowserEngine } from "./browser.ts";
 import { createNativeEngine, nativeStateSchema } from "./local-server.ts";
 import { createInputMeters } from "./inputs.ts";
+import { directGraph, edgeId, INPUT, moveEffect, OUTPUT, removeEffects, signalPath, wire } from "./effect-graph.ts";
 import { BLOCK } from "./worklet-types.ts";
-import { defaultConfig, type BrowserRig, type Model, type Tone } from "./types.ts";
+import { defaultConfig, type BrowserWorkspace, type Model, type Tone } from "./types.ts";
+
+await test("removing consecutive effects reconnects surviving ports and leaves unrelated cables alone", () => {
+  const graph = directGraph();
+  graph.nodes.push(...["a", "b", "c", "mix", "unused"].map(id => ({ id, type: "gain", label: id, enabled: true, params: {} })));
+  const incoming = { ...wire(INPUT, "a"), gain: 0.5 };
+  const between = wire("a", "b");
+  const outgoing = { ...wire("b", "mix", 2), gain: 0.25 };
+  const parallel = wire("c", "mix", 3);
+  const output = wire("mix", OUTPUT);
+  graph.edges = [incoming, between, outgoing, parallel, output, wire(INPUT, "c"), wire(INPUT, "unused")];
+  const next = removeEffects(graph, new Set(["a", "b"]), new Set([edgeId(incoming), edgeId(between), edgeId(outgoing)]));
+  assert.deepEqual(next.edges.toSorted((a, b) => edgeId(a).localeCompare(edgeId(b))),
+    [{ ...wire(INPUT, "mix", 2), gain: 0.125 }, parallel, output, wire(INPUT, "c"), wire(INPUT, "unused")]
+      .toSorted((a, b) => edgeId(a).localeCompare(edgeId(b))));
+  assert.deepEqual(signalPath(next), new Set([INPUT, "mix", "c", OUTPUT]));
+  const disconnected = removeEffects(next, new Set(), new Set([edgeId(output)]));
+  assert.equal(signalPath(disconnected).size, 0);
+});
+
+await test("moving an effect onto another cable rejoins its previous route", () => {
+  const before = { ...wire(INPUT, "amp"), gain: 0.5 };
+  const after = { ...wire("amp", "delay"), gain: 0.25 };
+  const insertion = { ...wire("delay", "mix", 2), gain: 0.8 };
+  const output = wire("mix", OUTPUT);
+  const edges = [before, after, insertion, output];
+  assert.equal(moveEffect(edges, after, "amp"), edges);
+  assert.deepEqual(moveEffect(edges, insertion, "amp"), [
+    wire("delay", "amp"), { ...wire("amp", "mix", 2), gain: 0.8 },
+    output, { ...wire(INPUT, "delay"), gain: 0.125 },
+  ]);
+});
 
 await test("the native contract preserves distinct requested and active rigs", async () => {
   const fixture: unknown = JSON.parse(await readFile(new URL("./native-state.json", import.meta.url), "utf8"));
@@ -34,8 +66,15 @@ await test("the worklet produces complete audio within each render call", async 
   port = port1;
   const status: unknown[] = [];
   port2.onmessage = (message: MessageEvent<unknown>) => status.push(message.data);
+  const graph = directGraph();
+  graph.nodes.push({ id: "boost", type: "gain", enabled: true, label: "Gain", params: { gainDb: 6.0206 } });
+  graph.edges = [
+    { ...wire(INPUT, OUTPUT), gain: .25 },
+    wire(INPUT, "boost"),
+    { ...wire("boost", OUTPUT), gain: .5 },
+  ];
   const processor = new ToanWoodProcessor({ processorOptions: {
-    module, captures: [], lite: [], preset: 0, ampMode: 0, mix: 0.22, trim: 0, level: -12, mute: 0,
+    module, graph: new TextEncoder().encode(JSON.stringify(graph)).buffer, captures: [], trim: 0, level: -12, mute: 0,
   } });
   await until(() => status.length > 0);
   assert.deepEqual(status[0], { ready: true });
@@ -45,7 +84,7 @@ await test("the worklet produces complete audio within each render call", async 
     const right = new Float32Array(quantum);
     assert.equal(processor.process([[source]], [[left, right]], {}), true);
     for (const [i, sample] of source.entries()) {
-      assert(Math.abs((left[i] ?? 0) - sample * 10 ** (-12 / 20)) < 1e-6);
+      assert(Math.abs((left[i] ?? 0) - sample * 1.25 * 10 ** (-12 / 20)) < 1e-6);
     }
     assert.deepEqual(left, right);
   }
@@ -119,7 +158,8 @@ function state(channel = 0, muted = false, scanStatus: string | null = null) {
   return {
     config: { ...config, channel }, backend: "default", requested: true, busy: false, playing: true,
     error: null, storage_error: null, input_db: 0, output_db: -12, muted, preset: 0, scene: 0,
-    rigs: [{ name: "Dry", scenes: ["Dry"] }], captures: [null, null, null, null], standard_chain: true,
+    rigs: [{ name: "Rig 1", scenes: [] }], captures: [null, null, null, null], standard_chain: true,
+    graph: directGraph(), graph_captures: {},
     amp_kind: null, stock_amp: null, stock_room: false, reverb_mix: null, meters: null, active_config: null,
     active_rig: { preset: 0, scene: 0, revision: 1 }, rig_revision: 1,
     analysis: { enabled: false, reference: 440, chord: null, pitch: null },
@@ -152,6 +192,31 @@ function setupBrowser(values = new Map<string, string>()) {
     }, configurable: true },
   });
 }
+
+await test("a slow device probe leaves native state polling responsive", async t => {
+  Object.defineProperty(globalThis, "location", { value: new URL(origin), configurable: true });
+  const probe = defer<Response>();
+  let current = state();
+  let probes = 0;
+  t.mock.method(globalThis, "fetch", (input: string) => {
+    const path = new URL(input).pathname;
+    if (path === "/api/v1/devices") {
+      probes++;
+      return probe.promise;
+    }
+    assert.equal(path, "/api/v1/state");
+    return Promise.resolve(Response.json(current));
+  });
+  const engine = createNativeEngine({ origin, token }, error => assert.fail(String(error)));
+  t.after(() => engine.close());
+  await engine.start();
+  await until(() => probes === 1);
+  current = state(1);
+  await until(() => engine.store.get().config.channel === 1);
+  assert.equal(probes, 1);
+  probe.resolve(Response.json({ backends: ["default"], devices: [] }));
+  await until(() => engine.store.get().backends.includes("default"));
+});
 
 await test("native snapshots cannot regress a committed route, and mute bypasses a download", async t => {
   Object.defineProperty(globalThis, "location", { value: new URL(origin), configurable: true });
@@ -205,7 +270,7 @@ await test("native snapshots cannot regress a committed route, and mute bypasses
 
   const tone: Tone = { id: 1, title: "Tone", user: { username: "test" }, format: "nam", gear: "amp" };
   const model: Model = { id: 1, name: "Delayed", model_url: "https://www.tone3000.com/file" };
-  const result = engine.applyTone(1, tone, model, { preset: 0, scene: 0 }, new AbortController().signal);
+  const result = engine.applyTone(1, tone, model, { preset: 0, scene: 0, node: "test-capture" }, new AbortController().signal);
   await until(() => catalogRequested);
   await engine.control({ action: "levels", input_db: 0, output_db: -12, muted: true });
   assert.deepEqual(muting, [true]);
@@ -233,6 +298,14 @@ await test("native snapshots cannot regress a committed route, and mute bypasses
   assert.equal(engine.store.get().outputs.some(output => output.id === "usb"), true);
 });
 
+const ampTarget = { preset: 0, scene: 0, node: "test-amp" };
+function addTestAmp() {
+  const graph = directGraph();
+  graph.nodes.push({ id: ampTarget.node, type: "nam", label: "NAM capture", enabled: true, params: {} });
+  graph.edges = [wire(INPUT, ampTarget.node), wire(ampTarget.node, OUTPUT)];
+  return graph;
+}
+
 await test("a delayed browser audition cannot replace a manual import and save failure is visible", async t => {
   setupBrowser(new Map([["toanwood.tone3000", JSON.stringify({
     access_token: "access", refresh_token: "refresh", expires_in: 120, expiresAt: Date.now() + 120000,
@@ -243,11 +316,11 @@ await test("a delayed browser audition cannot replace a manual import and save f
     requested = true;
     return download.promise;
   });
-  let saved: BrowserRig | undefined;
+  let saved: BrowserWorkspace | undefined;
   let allowSave = false;
   const storage = {
-    load: () => Promise.resolve(saved),
-    save: (rig: BrowserRig) => {
+    load: () => Promise.resolve(saved ?? { preset: 0, rigs: [{ name: "Rig 1", graph: directGraph(), captures: {} }] }),
+    save: (rig: BrowserWorkspace) => {
       if (!allowSave) return Promise.reject(new Error("Storage quota reached."));
       saved = rig;
       return Promise.resolve();
@@ -256,14 +329,15 @@ await test("a delayed browser audition cannot replace a manual import and save f
   const engine = createBrowserEngine(storage);
   t.after(async () => { await engine.close(); });
   await engine.start();
+  await engine.control({ ...ampTarget, action: "graph", graph: addTestAmp() });
   const tone: Tone = { id: 1, title: "Tone", user: { username: "test" }, format: "nam", gear: "amp" };
   const model: Model = { id: 1, name: "Delayed", model_url: "https://www.tone3000.com/file" };
-  const result = engine.applyTone(1, tone, model, { preset: 1, scene: 0 }, new AbortController().signal);
+  const result = engine.applyTone(1, tone, model, ampTarget, new AbortController().signal);
   await until(() => requested);
-  await engine.importFile(1, new File(["manual"], "manual.nam"));
+  await engine.importFile(1, new File(["manual"], "manual.nam"), ampTarget);
   download.resolve(new Response("old"));
   await result;
-  assert.equal(engine.store.get().captures[1]?.name, "manual.nam");
+  assert.equal(engine.store.get().graph_captures[ampTarget.node]?.name, "manual.nam");
   assert.match(engine.store.get().storage_error ?? "", /Could not save this rig/);
   allowSave = true;
   await engine.retryStorage();
@@ -272,10 +346,10 @@ await test("a delayed browser audition cannot replace a manual import and save f
   const reloaded = createBrowserEngine(storage);
   t.after(() => reloaded.close());
   await reloaded.start();
-  assert.equal(reloaded.store.get().captures[1]?.name, "manual.nam");
+  assert.equal(reloaded.store.get().graph_captures[ampTarget.node]?.name, "manual.nam");
 });
 
-await test("switching a browser variant preserves the selected size and amp type", async t => {
+await test("switching a browser variant preserves the selected effect and NAM size", async t => {
   setupBrowser(new Map([["toanwood.tone3000", JSON.stringify({
     access_token: "access", refresh_token: "refresh", expires_in: 120, expiresAt: Date.now() + 120000,
   })]]));
@@ -283,25 +357,51 @@ await test("switching a browser variant preserves the selected size and amp type
   const tone: Tone = { id: 1, title: "Tone", user: { username: "test" }, format: "nam", gear: "amp" };
   const first: Model = { id: 11, name: "Clean", model_url: "https://www.tone3000.com/clean" };
   const next: Model = { id: 12, name: "Crunch", model_url: "https://www.tone3000.com/crunch" };
-  const target = { preset: 1, scene: 0 };
+  const target = ampTarget;
   const signal = new AbortController().signal;
-  let saved: BrowserRig | undefined;
+  let saved: BrowserWorkspace | undefined;
   t.mock.method(globalThis, "fetch", () => Promise.resolve(new Response(modelBytes)));
   const storage = {
-    load: () => Promise.resolve(saved),
-    save: (rig: BrowserRig) => { saved = rig; return Promise.resolve(); },
+    load: () => Promise.resolve(saved ?? { preset: 0, rigs: [{ name: "Rig 1", graph: directGraph(), captures: {} }] }),
+    save: (rig: BrowserWorkspace) => { saved = rig; return Promise.resolve(); },
   };
   const engine = createBrowserEngine(storage);
   t.after(() => engine.close());
   await engine.start();
+  const graph = addTestAmp();
+  await engine.control({ ...target, action: "graph", graph });
   await engine.applyTone(1, tone, first, target, signal);
-  assert.equal(engine.store.get().captures[1]?.size, "full");
-  await engine.control({ ...target, action: "nam_size", slot: 1, size: "lite" });
-  await engine.control({ ...target, action: "amp_kind", kind: "amp_and_cab" });
+  assert.equal(engine.store.get().graph_captures[target.node]?.size, "full");
+  await engine.control({ ...target, action: "graph", graph: {
+    ...graph, nodes: graph.nodes.map(node => node.id === target.node ? { ...node, params: { namSize: 0 } } : node),
+  } });
   await engine.applyTone(1, tone, next, target, signal, first.id);
-  assert.equal(engine.store.get().captures[1]?.source?.modelId, next.id);
-  assert.equal(engine.store.get().captures[1]?.size, "lite");
-  assert.equal(engine.store.get().amp_kind, "amp_and_cab");
+  assert.equal(engine.store.get().graph_captures[target.node]?.source?.modelId, next.id);
+  assert.equal(engine.store.get().graph_captures[target.node]?.size, "lite");
   await assert.rejects(engine.applyTone(1, tone, next, target, signal, first.id), /capture changed/);
-  assert.equal(saved?.captures[1]?.size, "lite");
+  assert.equal(saved?.rigs[0]?.graph.nodes.find(node => node.id === target.node)?.params.namSize, 0);
+});
+
+await test("a starter variant import saves its identity and keeps the NAM size", async t => {
+  setupBrowser(new Map());
+  const modelBytes = JSON.stringify({ architecture: "SlimmableContainer", config: { submodels: [{}, {}] } });
+  const target = ampTarget;
+  let saved: BrowserWorkspace | undefined;
+  const storage = {
+    load: () => Promise.resolve(saved ?? { preset: 0, rigs: [{ name: "Rig 1", graph: directGraph(), captures: {} }] }),
+    save: (rig: BrowserWorkspace) => { saved = rig; return Promise.resolve(); },
+  };
+  const engine = createBrowserEngine(storage);
+  t.after(() => engine.close());
+  const withVariant = (starterVariant: string) => {
+    const graph = engine.store.get().graph;
+    return { ...graph, nodes: graph.nodes.map(node => node.id === target.node ? { ...node, starterVariant, params: { namSize: 0 } } : node) };
+  };
+  await engine.start();
+  await engine.control({ ...target, action: "graph", graph: addTestAmp() });
+  await engine.importFile(1, new File([modelBytes], "Clean.nam"), { ...target, graph: withVariant("clean") });
+  assert.equal(engine.store.get().graph_captures[target.node]?.size, "full");
+  await engine.importFile(1, new File([modelBytes], "Crunch.nam"), { ...target, graph: withVariant("crunch"), keep_size: true });
+  assert.equal(engine.store.get().graph_captures[target.node]?.size, "lite");
+  assert.equal(saved?.rigs[0]?.graph.nodes.find(node => node.id === target.node)?.starterVariant, "crunch");
 });

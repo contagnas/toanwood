@@ -335,10 +335,21 @@ fn run() -> Result<()> {
         (None, None)
     };
     let (mut library, saved_state) = match saved {
-        Some((library, state)) => (library, Some(state)),
+        Some((mut library, mut state)) => {
+            if let Some(selected) = library.remove_factory_defaults(state.preset) {
+                state.preset = selected;
+            } else {
+                state.preset = 0;
+                state.scene = 0;
+            }
+            (library, Some(state))
+        }
         None => (
             match args.values.get("archive") {
                 Some(p) => Library::open(Path::new(p))?,
+                None if use_workspace && !args.values.contains_key("preset") => {
+                    Library::starter_workspace()?
+                }
                 None => Library::factory()?,
             },
             None,

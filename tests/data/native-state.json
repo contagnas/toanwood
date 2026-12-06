@@ -14,7 +14,6 @@
     "revision": 12,
     "scene": 0
   },
-  "amp_kind": null,
   "analysis": {
     "chord": null,
     "chroma": null,
@@ -25,12 +24,6 @@
   },
   "backend": null,
   "busy": true,
-  "captures": [
-    null,
-    null,
-    null,
-    null
-  ],
   "config": {
     "backend": "default",
     "buffer_frames": 128,
@@ -42,6 +35,103 @@
     "output_channels": 2
   },
   "error": null,
+  "graph": {
+    "edges": [
+      {
+        "from": "__input__",
+        "fromPort": 0,
+        "gain": 1.0,
+        "to": "__toanwood_pedal__",
+        "toPort": 0
+      },
+      {
+        "from": "__toanwood_pedal__",
+        "fromPort": 0,
+        "gain": 1.0,
+        "to": "__toanwood_stock_amp_low-cut",
+        "toPort": 0
+      },
+      {
+        "from": "__toanwood_stock_amp_low-cut",
+        "fromPort": 0,
+        "gain": 1.0,
+        "to": "__toanwood_stock_amp_compressor",
+        "toPort": 0
+      },
+      {
+        "from": "__toanwood_stock_amp_compressor",
+        "fromPort": 0,
+        "gain": 1.0,
+        "to": "__toanwood_amp__",
+        "toPort": 0
+      },
+      {
+        "from": "__toanwood_amp__",
+        "fromPort": 0,
+        "gain": 1.0,
+        "to": "__output__",
+        "toPort": 0
+      }
+    ],
+    "nodes": [
+      {
+        "enabled": true,
+        "id": "__input__",
+        "label": "Input",
+        "params": {},
+        "resources": [],
+        "type": "input"
+      },
+      {
+        "enabled": true,
+        "id": "__toanwood_pedal__",
+        "label": "Pedal",
+        "params": {},
+        "resources": [],
+        "type": "gain"
+      },
+      {
+        "enabled": true,
+        "id": "__toanwood_stock_amp_low-cut",
+        "label": "Low cut",
+        "params": {
+          "highPass": 1.0,
+          "hz": 55.0
+        },
+        "resources": [],
+        "type": "filter_cut"
+      },
+      {
+        "enabled": true,
+        "id": "__toanwood_stock_amp_compressor",
+        "label": "Light compression",
+        "params": {
+          "makeup": 2.0,
+          "ratio": 2.0,
+          "threshold": -18.0
+        },
+        "resources": [],
+        "type": "compressor_vca"
+      },
+      {
+        "enabled": true,
+        "id": "__toanwood_amp__",
+        "label": "Amp",
+        "params": {},
+        "resources": [],
+        "type": "gain"
+      },
+      {
+        "enabled": true,
+        "id": "__output__",
+        "label": "Output",
+        "params": {},
+        "resources": [],
+        "type": "output"
+      }
+    ]
+  },
+  "graph_captures": {},
   "input_db": 3.0,
   "meters": {
     "backend_xruns": 0,
@@ -105,7 +195,6 @@
   "playing": true,
   "preset": 1,
   "requested": true,
-  "reverb_mix": null,
   "rig_revision": 0,
   "rigs": [
     {
@@ -131,8 +220,5 @@
     "status": null
   },
   "scene": 0,
-  "standard_chain": true,
-  "stock_amp": "Clean shaping (built in)",
-  "stock_room": false,
   "storage_error": null
 }

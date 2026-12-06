@@ -53,8 +53,7 @@ impl Architecture {
 
 fn catalog_gears(slot: RigSlot) -> &'static [&'static str] {
     match slot {
-        RigSlot::Pedal => &["pedal"],
-        RigSlot::Amp => &["amp", "amp-cab"],
+        RigSlot::Pedal | RigSlot::Amp => &["amp", "amp-cab", "pedal"],
         RigSlot::Cabinet => &["cab"],
         RigSlot::Reverb => &["space"],
     }
@@ -74,7 +73,7 @@ pub enum Feed {
     Downloaded,
 }
 impl Feed {
-    fn endpoint(self, page: usize, slot: RigSlot) -> String {
+    fn endpoint(self, page: usize, slot: Option<RigSlot>) -> String {
         let name = match self {
             Self::Trending => return "/tones/trending".into(),
             Self::Latest => return "/tones/latest".into(),
@@ -85,7 +84,7 @@ impl Feed {
         let mut path = format!("/tones/{name}?page={page}&page_size=100");
         // The API accepts one gear. Amp slots accept both heads and full rigs,
         // so preserve the feed's ordering and filter those results locally.
-        if let [gear] = catalog_gears(slot) {
+        if let Some([gear]) = slot.map(catalog_gears) {
             path.push_str("&gear=");
             path.push_str(gear);
         }
@@ -146,7 +145,8 @@ impl Tone {
         } else {
             &self.gear
         };
-        self.format == catalog_format(slot) && catalog_gears(slot).contains(&gear)
+        self.format == catalog_format(slot)
+            && (slot.ir().is_none() || catalog_gears(slot).contains(&gear))
     }
 
     pub fn gear_label(&self) -> &str {
@@ -338,8 +338,11 @@ impl Client {
     pub fn user(&self) -> Result<User> {
         self.get("/user")
     }
-    pub fn feed(&self, feed: Feed, page: usize, slot: RigSlot) -> Result<Page<Tone>> {
-        let mut result: Page<Tone> = if feed == Feed::Trending {
+    pub fn trending(&self) -> Result<Page<Tone>> {
+        self.get("/tones/trending")
+    }
+    pub fn feed(&self, feed: Feed, page: usize, slot: Option<RigSlot>) -> Result<Page<Tone>> {
+        let mut result: Page<Tone> = if let (Feed::Trending, Some(slot)) = (feed, slot) {
             let mut data = Vec::new();
             for gear in catalog_gears(slot) {
                 let response: Page<Tone> = self.get(&format!("/tones/trending?gear={gear}"))?;
@@ -352,7 +355,10 @@ impl Client {
         } else {
             self.get(&feed.endpoint(page, slot))?
         };
-        result.data.retain(|tone| tone.fits(slot));
+        result.data.retain(|tone| match slot {
+            Some(slot) => tone.fits(slot),
+            None => tone.format == "nam" || tone.fits(RigSlot::Cabinet) || tone.fits(RigSlot::Reverb),
+        });
         Ok(result)
     }
     pub fn tone(&self, id: u64) -> Result<Tone> {
@@ -542,7 +548,7 @@ pub struct BrowserFlow {
 #[derive(Clone, Copy)]
 pub enum BrowserPurpose {
     SignIn,
-    SelectTone(RigSlot, Architecture),
+    SelectTone(Option<RigSlot>, Architecture),
 }
 
 impl BrowserFlow {
@@ -576,17 +582,14 @@ impl BrowserFlow {
             ("menubar", "true"),
         ]);
         if let BrowserPurpose::SelectTone(slot, architecture) = purpose {
-            let gears = catalog_gears(slot).join("_");
-            authorize.query_pairs_mut().extend_pairs([
-                ("prompt", "select_tone"),
-                ("format", catalog_format(slot)),
-                ("gears", &gears),
-                ("preview", "true"),
-            ]);
-            if slot.ir().is_none() {
-                authorize
-                    .query_pairs_mut()
-                    .append_pair("architecture", architecture.parameter());
+            let mut query = authorize.query_pairs_mut();
+            query.extend_pairs([("prompt", "select_tone"), ("preview", "true")]);
+            if let Some(slot) = slot {
+                query.append_pair("format", catalog_format(slot));
+                query.append_pair("gears", &catalog_gears(slot).join("_"));
+                if slot.ir().is_none() {
+                    query.append_pair("architecture", architecture.parameter());
+                }
             }
         }
         Ok(Self {
@@ -779,7 +782,7 @@ mod tests {
     fn ir_picker_selects_the_ir_format_without_nam_architecture() {
         let flow = BrowserFlow::begin(
             "t3k_pub_test",
-            BrowserPurpose::SelectTone(RigSlot::Cabinet, Architecture::A2),
+            BrowserPurpose::SelectTone(Some(RigSlot::Cabinet), Architecture::A2),
         )
         .unwrap();
         let authorize = Url::parse(&flow.url).unwrap();
@@ -790,10 +793,25 @@ mod tests {
     }
 
     #[test]
+    fn general_picker_leaves_the_capture_filters_open() {
+        let flow = BrowserFlow::begin(
+            "t3k_pub_test",
+            BrowserPurpose::SelectTone(None, Architecture::A2),
+        )
+        .unwrap();
+        let authorize = Url::parse(&flow.url).unwrap();
+        let params: std::collections::HashMap<_, _> = authorize.query_pairs().collect();
+        assert_eq!(params["prompt"], "select_tone");
+        for filter in ["format", "gears", "architecture"] {
+            assert!(!params.contains_key(filter));
+        }
+    }
+
+    #[test]
     fn select_flow_uses_pkce_and_handles_a_loopback_cancel() {
         let flow = BrowserFlow::begin(
             "t3k_pub_test",
-            BrowserPurpose::SelectTone(RigSlot::Amp, Architecture::A1),
+            BrowserPurpose::SelectTone(Some(RigSlot::Amp), Architecture::A1),
         )
         .unwrap();
         let authorize = Url::parse(&flow.url).unwrap();

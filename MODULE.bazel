@@ -16,6 +16,8 @@ npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm")
 npm.npm_translate_lock(
     name = "npm",
     pnpm_lock = "//web:pnpm-lock.yaml",
+    # Preserve exact optional property types through React Flow's generic node.
+    patches = {"@xyflow/system@1.0.1": ["//web:xyflow-internal-node.patch"]},
 )
 use_repo(npm, "npm")
 

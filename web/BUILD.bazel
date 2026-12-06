@@ -13,6 +13,7 @@ npm_link_all_packages(name = "node_modules")
 
 TS_SOURCES = glob(["*.ts", "*.tsx"])
 TS_DEPS = [
+    ":node_modules/@xyflow/react",
     ":node_modules/@types/node",
     ":node_modules/@types/react",
     ":node_modules/@types/react-dom",
@@ -59,7 +60,9 @@ ts_bundle(
     srcs = TS_SOURCES,
     entry_point = "main.tsx",
     checks = CHECKS,
+    css = True,
     deps = [
+        ":node_modules/@xyflow/react",
         ":node_modules/react",
         ":node_modules/react-dom",
         ":node_modules/zod",
@@ -131,6 +134,7 @@ copy_to_directory(
         ":worklet",
         "//:LICENSE",
         "//:THIRD_PARTY_NOTICES.md",
+        "//:assets/starter-overdrive.nam",
         "//:assets/tone3000-logo.png",
     ],
     root_paths = [".", "assets"],

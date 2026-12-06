@@ -4,7 +4,7 @@ ToanWood is a guitar and bass effects processor for Neural Amp Modeler (NAM)
 captures and WAV impulse responses. Play at [toanwood.com](https://toanwood.com/)
 using your audio interface. In browser mode, an AudioWorklet runs the
 WebAssembly audio engine on your device. Allow
-microphone access and use the meters in **Audio setup** to find your guitar channel.
+microphone access and use the meters in **Audio settings** to find your guitar channel.
 
 ## ToanWood Local
 
@@ -30,27 +30,28 @@ when you close the page.
 
 ## Rigs and captures
 
-Start with **Dry**, **Clean**, **Crunch**, or **Room**. The signal chain has four
-slots in playback order.
+Use the sidebar search to find effects by name, category, or capture variant.
+Drag an effect onto a cable to insert it between its endpoints. Adding another
+effect replaces the last addition until you interact with it. Connect the right port of
+one effect to the left port of the next to route audio from **Guitar input** to
+**Audio output**. A node can feed multiple branches. Use a **Mixer** to recombine
+them. Adjust or bypass each effect directly on its node. Drag the panel dividers
+to resize the **Effects** and **Audio settings** panels. Use the bottom bar for
+volume and live diagnostics.
 
-1. **Pedal** takes a NAM pedal capture.
-2. **Amp** takes a NAM amp head or amp-and-cab capture. Set **Capture type** to
-   **Amp + cab** to bypass the cabinet slot when the capture includes a speaker.
-3. **Cabinet** takes a WAV speaker and microphone impulse response.
-4. **Reverb** takes a WAV room impulse response with a wet/dry **Mix** control.
-
-Use **Load NAM** or **Load WAV** to import a file. The **Starter tones** picker
-downloads a capture only when you select it. Open **TONE3000** on a slot to
-browse compatible community captures. Choose a variant and click **Demo** to
-hear it while keeping the catalog open, or **Select** to load it and close the
+Click or drag a capture from **NAM** in the sidebar, or choose **Import NAM**
+to add your own. Find cabinet and reverb captures under **IR** in the sidebar,
+or use **Import IR** to add a WAV. Only the selected variant downloads. Open
+**TONE3000** in the sidebar to browse NAM and IR captures together. Choose a
+variant and click **Demo** to hear it while keeping the catalog open, or **Select** to load it and close the
 catalog. Closing the catalog keeps your last demo in the rig. Use
 **Search on TONE3000** to open the full picker.
 
-ToanWood Local saves rigs, captures, and audio settings automatically. **New
-rig** copies the selected rig and **Rename** changes its name. On Linux, rigs
+Both audio modes save graphs, captures, and audio settings automatically.
+**New rig** copies the selected rig and **Rename** changes its name. On Linux, local rigs
 are stored in `$XDG_DATA_HOME/toanwood/rigs.zip` and audio settings in
 `$XDG_CONFIG_HOME/toanwood/audio.json`, with defaults of `~/.local/share` and
-`~/.config`. The browser saves the active rig and audio settings in browser
+`~/.config`. Browser audio keeps its rigs and audio settings in browser
 storage.
 
 ## Run from source
@@ -86,7 +87,7 @@ Run these commands from the Nix development shell.
 ```bash
 bazel run //:toanwood -- --help
 bazel run //:toanwood -- devices
-bazel run //:toanwood -- demo --preset Crunch --output /tmp/demo.wav
+bazel run //:toanwood -- demo --output /tmp/demo.wav
 bazel run //:toanwood -- render --nam amp-head.nam --ir cabinet.wav \
   --input dry.wav --output wet.wav
 ```

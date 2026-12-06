@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { GEAR_LABELS, SLOTS, httpsUrl } from "./tone3000.ts";
+import { captureSlot, GEAR_LABELS, httpsUrl } from "./tone3000.ts";
 
 import {
   architectureSchema, errorMessage, feedSchema, type Architecture, type CaptureSource, type CatalogUser,
-  type Engine, type Feed, type Model, type Perform, type Slot, type Target, type Task, type Tone,
+  type CaptureDestination, type Engine, type Feed, type Model, type Perform, type Slot, type Task, type Tone,
 } from "./types.ts";
 
 type ChooseModel = (tone: Tone, model: () => Model | undefined | Promise<Model | undefined>, close: boolean) => void;
@@ -19,7 +19,7 @@ const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms
 
 export function VariantSelect({ engine, source, architecture, slot, target, disabled, perform }: {
   engine: Engine; source: CaptureSource & { modelId: number }; architecture: Architecture;
-  slot: Slot; target: Target; disabled: boolean; perform: Perform;
+  slot: Slot; target: CaptureDestination; disabled: boolean; perform: Perform;
 }) {
   const service = engine.catalog;
   const [initial] = useState(source.modelId);
@@ -27,8 +27,10 @@ export function VariantSelect({ engine, source, architecture, slot, target, disa
   const [failure, setFailure] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [applying, setApplying] = useState(false);
+  const [requested, setRequested] = useState(false);
 
   useEffect(() => {
+    if (!requested) return;
     const request = new AbortController();
     setFailure("");
     async function read(tone: Tone, version: Architecture) {
@@ -56,7 +58,7 @@ export function VariantSelect({ engine, source, architecture, slot, target, disa
       }
     })();
     return () => request.abort();
-  }, [service, source.toneId, architecture, initial, attempt]);
+  }, [service, source.toneId, architecture, initial, attempt, requested]);
 
   const selection = useRef<AbortController | null>(null);
   useEffect(() => () => selection.current?.abort(), []);
@@ -64,7 +66,8 @@ export function VariantSelect({ engine, source, architecture, slot, target, disa
   const models = loaded?.models ?? [];
   return <>
     <label>Variant
-      <select value={current} disabled={disabled || applying || !models.some(model => model.id !== current)}
+      <select value={current} disabled={disabled || applying || Boolean(loaded && !models.some(model => model.id !== current))}
+        onFocus={() => setRequested(true)} onPointerDown={() => setRequested(true)}
         onChange={event => {
           const next = models.find(model => model.id === Number(event.target.value));
           if (!loaded || !next || next.id === current) return;
@@ -86,7 +89,7 @@ export function VariantSelect({ engine, source, architecture, slot, target, disa
         {models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}
       </select>
     </label>
-    {!loaded && !failure && <span className="stage-note" role="status">Loading variants…</span>}
+    {requested && !loaded && !failure && <span className="stage-note" role="status">Loading variants…</span>}
     {failure && <div className="stage-note" role="status">{failure}{" "}
       <button type="button" disabled={disabled} onClick={() => setAttempt(previous => previous + 1)}>Retry variants</button>
     </div>}
@@ -96,6 +99,34 @@ export function VariantSelect({ engine, source, architecture, slot, target, disa
 function Picture({ url, className }: { url?: string | null | undefined; className: string }) {
   const src = httpsUrl(url);
   return <span className={className}>{src && <img src={src} alt="" loading="lazy" referrerPolicy="no-referrer" />}</span>;
+}
+
+export function TrendingTones({ tones, query, busy, open }: {
+  tones: Tone[]; query: string; busy: boolean; open(tone: Tone): void;
+}) {
+  const rows = tones.flatMap(tone => {
+    const slot = captureSlot(tone);
+    const gear = GEAR_LABELS.get(tone.gear) ?? tone.gear;
+    const matches = [tone.title, `${gear} ${tone.format}`, tone.user.username, "trending on tone3000"]
+      .some(value => value.toLowerCase().includes(query));
+    return slot !== undefined && matches ? [{ tone, gear }] : [];
+  });
+  if (!rows.length) return null;
+  return <section className="palette-group" aria-labelledby="trending-tones">
+    <h3 id="trending-tones">Trending on TONE3000</h3>
+    <ul className="nam-tone-list">
+      {rows.map(({ tone, gear }) => <li className="nam-tone" key={tone.id}>
+        <button type="button" className="nam-tone-button trending-tone-button" disabled={busy} onClick={() => open(tone)}>
+          <Picture url={tone.images?.[0]} className="trending-tone-cover" />
+          <span>{tone.title}</span>
+          <img className="trending-tone-logo" src="./tone3000-logo.png" alt="TONE3000" />
+        </button>
+        <span className="nam-credit trending-tone-meta">
+          <Picture url={tone.user.avatar_url} className="catalog-avatar" />@{tone.user.username} · {gear} · {tone.format.toUpperCase()}
+        </span>
+      </li>)}
+    </ul>
+  </section>;
 }
 
 function ToneInfo({ tone, children }: { tone: Tone; children: ReactNode }) {
@@ -163,14 +194,16 @@ function ToneRow({ tone, busy, open, selectModel, variants }: {
   </li>;
 }
 
-export function Catalog({ engine, slot, source, onClose }: {
-  engine: Engine; slot: Slot; source?: CaptureSource | undefined; onClose(): void;
+export function Catalog({ engine, initialTone, onClose, target, onApplied, onAccountChange }: {
+  engine: Engine; initialTone?: Tone | undefined; onClose(): void;
+  target(title: string, slot: Slot): CaptureDestination;
+  onApplied?: (() => void) | undefined;
+  onAccountChange(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const abort = useRef(new AbortController());
   const cached = useRef(new Map<string, Variants>());
   const lastApplied = useRef<number | undefined>(undefined);
-  const target = useRef(engine.store.get());
   const service = engine.catalog;
   const [user, setUser] = useState<CatalogUser | null>(null);
   const [feed, setFeed] = useState<Feed>("trending");
@@ -202,16 +235,29 @@ export function Catalog({ engine, slot, source, onClose }: {
   const readVariants = useRef({ version: architecture, read: variantReader(architecture) });
   if (readVariants.current.version !== architecture) readVariants.current = { version: architecture, read: variantReader(architecture) };
 
+  function toneSlot(tone: Tone) {
+    const match = captureSlot(tone);
+    if (match === undefined) throw new Error("Choose a NAM capture, cabinet IR, or reverb IR.");
+    return match;
+  }
+
   async function loadFeed(name: Feed, reset = true) {
     const current = !reset && view.kind === "feed" ? view : null;
     let number = current?.page ?? 0;
     const data = [...(current?.entries ?? [])];
     let result;
     do {
-      result = await service.feed(slot, name, ++number);
+      result = await service.feed(undefined, name, ++number);
+      let entries = result.data;
+      if (name === "trending" && number === 1 && !abort.current.signal.aborted) {
+        const present = new Set(entries.map(captureSlot));
+        const missing = ([1, 2, 3] as const).filter(type => !present.has(type));
+        const extra = await Promise.allSettled(missing.map(type => service.feed(type, name, number)));
+        entries = entries.concat(extra.flatMap(item => item.status === "fulfilled" ? item.value.data : []));
+      }
       if (abort.current.signal.aborted) return;
       const seen = new Set(data.map(tone => tone.id));
-      for (const tone of result.data) {
+      for (const tone of entries) {
         if (seen.has(tone.id)) continue;
         seen.add(tone.id);
         data.push(tone);
@@ -222,6 +268,7 @@ export function Catalog({ engine, slot, source, onClose }: {
   }
 
   async function loadTone(tone: Tone, version = architecture, next = false) {
+    toneSlot(tone);
     const result = await variantReader(version)(tone, next);
     if (abort.current.signal.aborted) return;
     setView({ kind: "tone", tone, models: result.data, more: result.more });
@@ -236,7 +283,7 @@ export function Catalog({ engine, slot, source, onClose }: {
     finally { if (!abort.current.signal.aborted) setBusy(false); }
   }
 
-  async function showAccount(toneId: number | null = null) {
+  async function showAccount(tone: Tone | number | null, authorized = false) {
     let account = await service.session();
     while (account.busy && !abort.current.signal.aborted) {
       await wait(250);
@@ -244,35 +291,38 @@ export function Catalog({ engine, slot, source, onClose }: {
     }
     if (abort.current.signal.aborted) return;
     setUser(account.user ?? null);
+    if (authorized && account.user?.username !== user?.username) onAccountChange();
     if (!account.user) return setStatus(account.error ?? "");
-    if (toneId) await loadTone(await service.tone(toneId));
+    if (tone) await loadTone(typeof tone === "number" ? await service.tone(tone) : tone);
     else await loadFeed(feed);
   }
 
   useEffect(() => {
     dialog.current?.showModal();
-    void run(() => showAccount(source?.toneId ?? null));
+    void run(() => showAccount(initialTone ?? null));
     return () => abort.current.abort();
   }, []);
 
   function connect(search: boolean) {
     void run(async () => {
-      const selection = search ? { slot, architecture } : undefined;
+      const selection = search ? { architecture } : undefined;
       const id = await service.authorize(abort.current.signal, selection);
-      await showAccount(id);
+      await showAccount(id ?? initialTone ?? null, true);
     }, "Finish in the TONE3000 window.");
   }
 
   const useModel: ChooseModel = (tone, getModel, close) => {
     void run(async () => {
+      const destinationSlot = toneSlot(tone);
       const model = await getModel();
       if (!model) throw new Error("This tone has no matching variants.");
       if (lastApplied.current !== model.id && !abort.current.signal.aborted) {
-        await engine.applyTone(slot, tone, model, target.current, abort.current.signal);
+        await engine.applyTone(destinationSlot, tone, model, target(tone.title, destinationSlot), abort.current.signal);
         lastApplied.current = model.id;
+        onApplied?.();
       }
       if (abort.current.signal.aborted) return;
-      setStatus(`${model.name} loaded into ${SLOTS[slot].label}.`);
+      setStatus(`${model.name} loaded.`);
       if (close) onClose();
     });
   }
@@ -281,7 +331,7 @@ export function Catalog({ engine, slot, source, onClose }: {
     onCancel={event => { event.preventDefault(); onClose(); }}>
     <header className="catalog-head">
       <div><img className="catalog-logo" src="./tone3000-logo.png" alt="TONE3000" />
-        <h2 id="catalog-title">{SLOTS[slot].label} · TONE3000</h2></div>
+        <h2 id="catalog-title">TONE3000</h2></div>
       <button type="button" autoFocus onClick={onClose}>Close</button>
     </header>
     {!user ? <div className="catalog-splash">
@@ -294,6 +344,7 @@ export function Catalog({ engine, slot, source, onClose }: {
           <button type="button" disabled={busy} onClick={() => run(async () => {
             await service.signout();
             setUser(null);
+            onAccountChange();
             setView({ kind: "feed", entries: [], page: 0, more: false });
             setStatus("");
             cached.current.clear();
@@ -307,7 +358,7 @@ export function Catalog({ engine, slot, source, onClose }: {
             const name = feedSchema.parse(event.target.value);
             setFeed(name); void run(() => loadFeed(name));
           }}>{feeds.map(([name, label]) => <option key={name} value={name}>{label}</option>)}</select></label>}
-        {SLOTS[slot].format === "nam" && <label>NAM architecture <select value={architecture} disabled={busy} onChange={event => {
+        {opened?.format === "nam" && <label>NAM architecture <select value={architecture} disabled={busy} onChange={event => {
           const version = architectureSchema.parse(event.target.value);
           setArchitecture(version);
           if (opened) void run(() => loadTone(opened, version));

@@ -46,6 +46,9 @@ impl Graph {
         }
         let input = *ids.get("__input__").ok_or("graph is missing __input__")?;
         let output = *ids.get("__output__").ok_or("graph is missing __output__")?;
+        if graph.nodes[input].kind != "input" || graph.nodes[output].kind != "output" {
+            return Err("Invalid graph input or output".into());
+        }
         let reverb = ids.get(IrKind::Reverb.node_id()).copied();
         let mut routes = Vec::new();
         for (i, node) in graph.nodes.iter().enumerate() {
@@ -54,6 +57,9 @@ impl Graph {
                 let source = *ids
                     .get(edge.from.as_str())
                     .ok_or_else(|| format!("edge has unknown source {}", edge.from))?;
+                if source == output {
+                    return Err("Output node cannot have outgoing edges".into());
+                }
                 if !edge.gain.is_finite() || edge.gain.abs() > 16.0 {
                     return Err("invalid edge gain".into());
                 }
@@ -137,8 +143,19 @@ impl Graph {
                 output: [[0.0; 2]; BLOCK],
             });
         }
+        let stages: Vec<_> = stages.into_iter().map(Option::unwrap).collect();
+        let mut audible = vec![false; stages.len()];
+        audible[output] = true;
+        for &index in order.iter().rev() {
+            if audible[index] {
+                for edge in &stages[index].incoming {
+                    audible[edge.source] = true;
+                }
+            }
+        }
+        order.retain(|&index| audible[index]);
         Ok(Self {
-            stages: stages.into_iter().map(Option::unwrap).collect(),
+            stages,
             order,
             input,
             output,

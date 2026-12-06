@@ -1,0 +1,11 @@
+--- dist/index.d.ts
++++ dist/index.d.ts
+@@ -140,7 +140,7 @@
+   /** Type of node defined in nodeTypes */
+   type: NodeType;
+ });
+-export type InternalNodeBase<NodeType extends NodeBase = NodeBase> = Omit<NodeType, 'measured'> & {
++export type InternalNodeBase<NodeType extends NodeBase = NodeBase> = NodeType & {
+   measured: {
+     width?: number;
+     height?: number;

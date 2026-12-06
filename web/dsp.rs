@@ -3,16 +3,15 @@ use toanwood::{
     BLOCK, Result,
     effects::{Buffer, db},
     graph::Graph,
-    preset::{IrImport, IrKind, Library, NamImport, NamKind, NamSize, RigSlot},
+    preset::{CaptureImport, IrImport, Library, NamImport},
 };
 
 const MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 
 struct Engine {
     library: Library,
-    preset: usize,
     graph: Option<Graph>,
-    capture: Vec<u8>,
+    bytes: Vec<u8>,
     error: String,
     input: [f32; BLOCK],
     output: Buffer,
@@ -21,51 +20,31 @@ struct Engine {
 }
 
 impl Engine {
-    fn load_capture(&mut self, slot: u32, amp_mode: u32, mix: f32, lite: bool) -> Result<()> {
-        let bytes = std::mem::take(&mut self.capture);
-        let bytes = bytes.as_slice();
-        match slot {
-            0 | 1 => {
-                let slot = if slot == 0 {
-                    RigSlot::Pedal
-                } else {
-                    RigSlot::Amp
-                };
-                let capture = NamImport::read(slot.label(), String::new(), bytes)?;
-                self.library.set_nam(self.preset, 0, slot, capture)?;
-                if lite {
-                    self.library
-                        .set_nam_size(self.preset, 0, slot, NamSize::Lite)?;
-                }
-                if slot == RigSlot::Amp && amp_mode != 0 {
-                    let kind = if amp_mode == 1 {
-                        NamKind::Head
-                    } else {
-                        NamKind::AmpAndCab
-                    };
-                    self.library.set_amp_kind(self.preset, 0, kind)?;
-                }
-            }
-            2 | 3 => {
-                let kind = if slot == 2 {
-                    IrKind::Cabinet
-                } else {
-                    IrKind::Reverb
-                };
-                let ir = IrImport::read(kind.label(), kind, bytes)?;
-                self.library.set_ir(self.preset, 0, ir)?;
-                if kind == IrKind::Reverb {
-                    self.library.set_reverb_mix(self.preset, 0, mix)?;
-                }
-            }
-            _ => return Err("Unknown capture slot".into()),
-        }
-        Ok(())
+    fn load_capture(&mut self, index: usize) -> Result<()> {
+        let data = std::mem::take(&mut self.bytes);
+        let node = self
+            .library
+            .graph(0, 0)?
+            .nodes
+            .get(index)
+            .ok_or("Unknown capture effect")?;
+        let slot = node.capture_slot().ok_or("Unsupported capture effect")?;
+        let capture = if let Some(kind) = slot.ir() {
+            CaptureImport::Ir(IrImport::read(&node.label, kind, data.as_slice())?)
+        } else {
+            CaptureImport::Nam(NamImport::read(
+                &node.label,
+                String::new(),
+                data.as_slice(),
+            )?)
+        };
+        let target = node.id.clone();
+        self.library
+            .set_node_capture(0, 0, &target, Some(capture), None, true)
     }
 
-    fn process(&mut self, input_db: f32, output_db: f32, muted: bool, reverb_mix: f32) {
+    fn process(&mut self, input_db: f32, output_db: f32, muted: bool) {
         let Some(graph) = &mut self.graph else { return };
-        graph.set_reverb_mix(reverb_mix);
         let input_target = db(input_db);
         let output_target = if muted { 0.0 } else { db(output_db) };
         for sample in &mut self.input {
@@ -110,12 +89,11 @@ fn configure(action: impl FnOnce(&mut Engine) -> Result<()>) -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn initialize(preset: usize, input_db: f32, output_db: f32, muted: u32) {
+pub extern "C" fn initialize(input_db: f32, output_db: f32, muted: u32) {
     ENGINE.set(Some(Engine {
-        library: Library::factory().expect("build starter rigs"),
-        preset,
+        library: Library::workspace(),
         graph: None,
-        capture: Vec::new(),
+        bytes: Vec::new(),
         error: String::new(),
         input: [0.0; BLOCK],
         output: [[0.0; 2]; BLOCK],
@@ -125,27 +103,36 @@ pub extern "C" fn initialize(preset: usize, input_db: f32, output_db: f32, muted
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn capture_buffer(size: usize) -> *mut u8 {
+pub extern "C" fn data_buffer(size: usize) -> *mut u8 {
     with_engine(|engine| {
         if size == 0 || size > MAX_CAPTURE_BYTES {
-            engine.error = "Capture files must be between 1 byte and 32 MiB".into();
+            engine.error = "Audio data must be between 1 byte and 32 MiB".into();
             return std::ptr::null_mut();
         }
-        engine.capture.resize(size, 0);
-        engine.capture.as_mut_ptr()
+        engine.bytes.resize(size, 0);
+        engine.bytes.as_mut_ptr()
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn load_capture(slot: u32, amp_mode: u32, mix: f32, lite: u32) -> u32 {
-    configure(|engine| engine.load_capture(slot, amp_mode, mix, lite != 0))
+pub extern "C" fn load_graph() -> u32 {
+    configure(|engine| {
+        let graph = serde_json::from_slice(&std::mem::take(&mut engine.bytes))?;
+        engine.library.replace_graph(0, 0, graph)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn load_capture(index: usize) -> u32 {
+    configure(|engine| engine.load_capture(index))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn build_graph() -> u32 {
     configure(|engine| {
         engine.graph = Some(Graph::new_mono_input(
-            engine.library.graph(engine.preset, 0)?,
+            engine.library.graph(0, 0)?,
             &engine.library,
         )?);
         Ok(())
@@ -173,6 +160,6 @@ pub extern "C" fn error_size() -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn process_block(input_db: f32, output_db: f32, muted: u32, reverb_mix: f32) {
-    with_engine(|engine| engine.process(input_db, output_db, muted != 0, reverb_mix));
+pub extern "C" fn process_block(input_db: f32, output_db: f32, muted: u32) {
+    with_engine(|engine| engine.process(input_db, output_db, muted != 0));
 }

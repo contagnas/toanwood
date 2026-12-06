@@ -10,11 +10,10 @@ const API = `${HOME}/api/v1`;
 const CLIENT_ID = "t3k_pub_dKgKYuVHFT_jXyTgeFjuz5gQbvfpH1Ha";
 const CALLBACK = new URL("./tone3000-callback.html", import.meta.url).href;
 const LOGIN_KEY = "toanwood.tone3000";
-const pedal = { slot: 0, label: "Pedal", gears: ["pedal"], format: "nam" } as const;
-const amp = { slot: 1, label: "Amp", gears: ["amp", "amp-cab"], format: "nam" } as const;
+const nam = { slot: 1, label: "NAM tones", gears: ["amp", "amp-cab", "pedal"], format: "nam" } as const;
 const cabinet = { slot: 2, label: "Cabinet", gears: ["cab"], format: "ir" } as const;
 const reverb = { slot: 3, label: "Reverb", gears: ["space"], format: "ir" } as const;
-export const SLOTS = [pedal, amp, cabinet, reverb] as const;
+export const SLOTS = [nam, nam, cabinet, reverb] as const;
 export const GEAR_LABELS: ReadonlyMap<string, string> = new Map([
   ["pedal", "Pedal"], ["amp", "Amp head"], ["amp-cab", "Amp + cab"], ["full-rig", "Amp + cab"],
   ["cab", "Cabinet"], ["space", "Reverb"],
@@ -133,10 +132,10 @@ async function authorized(url: string | URL, signal?: AbortSignal) {
   return response;
 }
 
-async function api<T>(schema: z.ZodMiniType<T>, path: string, params: Query = {}): Promise<T> {
+async function api<T>(schema: z.ZodMiniType<T>, path: string, params: Query = {}, signal?: AbortSignal): Promise<T> {
   const url = new URL(API + path);
   url.search = queryParams(params).toString();
-  const value: unknown = await (await authorized(url)).json();
+  const value: unknown = await (await authorized(url, signal)).json();
   return schema.parse(value);
 }
 
@@ -160,12 +159,14 @@ async function authorize(signal: AbortSignal, selection?: CatalogSelection) {
       code_challenge: challenge, code_challenge_method: "S256", menubar: "true",
     }).toString();
     if (selection) {
-      const { gears, format } = SLOTS[selection.slot];
       url.searchParams.set("prompt", "select_tone");
-      url.searchParams.set("gears", gears.join("_"));
-      url.searchParams.set("format", format);
       url.searchParams.set("preview", "true");
-      if (format === "nam") url.searchParams.set("architecture", selection.architecture);
+      if (selection.slot !== undefined) {
+        const { gears, format } = SLOTS[selection.slot];
+        url.searchParams.set("gears", gears.join("_"));
+        url.searchParams.set("format", format);
+        if (format === "nam") url.searchParams.set("architecture", selection.architecture);
+      }
     }
     const callback = await new Promise<z.infer<typeof oauthCallbackSchema>>((resolve, reject) => {
       const timeout = setTimeout(() => finish(new Error("TONE3000 sign-in timed out.")), 300000);
@@ -199,18 +200,24 @@ async function authorize(signal: AbortSignal, selection?: CatalogSelection) {
   }
 }
 
-function fits(tone: Tone, slot: Slot) {
-  const { gears, format } = SLOTS[slot];
-  return tone.format === format && gears.some(gear => gear === (tone.gear === "full-rig" ? "amp-cab" : tone.gear));
+export function captureSlot(tone: Tone): Slot | undefined {
+  if (tone.format === "nam") return 1;
+  if (tone.format === "ir" && tone.gear === "cab") return 2;
+  if (tone.format === "ir" && tone.gear === "space") return 3;
+  return undefined;
 }
 
-async function feed(slot: Slot, name: Feed, page: number) {
-  const { gears } = SLOTS[slot];
-  const all = name === "trending" || name !== "latest" && gears.length === 1
-    ? await Promise.all(gears.map(gear => api(catalogPage(toneSchema), `/tones/${name}`, name === "trending" ? { gear } : { gear, page, page_size: 100 })))
-    : [await api(catalogPage(toneSchema), `/tones/${name}`, name === "latest" ? {} : { page, page_size: 100 })];
+async function feed(slot: Slot | undefined, name: Feed, page: number) {
+  const gears = slot === undefined ? [] : SLOTS[slot].gears;
+  const byGear = (name === "trending" && gears.length > 0) || (name !== "latest" && gears.length === 1);
+  const filters = byGear ? gears : [undefined];
+  const paging: Query = name === "trending" || name === "latest" ? {} : { page, page_size: 100 };
+  const all = await Promise.all(filters.map(gear => api(catalogPage(toneSchema), `/tones/${name}`, gear ? { ...paging, gear } : paging)));
   return {
-    data: all.flatMap(result => result.data).filter(tone => fits(tone, slot)),
+    data: all.flatMap(result => result.data).filter(tone => {
+      const capture = captureSlot(tone);
+      return capture !== undefined && (slot === undefined || capture === (slot === 0 ? 1 : slot));
+    }),
     more: all.some(result => page < (result.total_pages ?? 1)),
   };
 }
@@ -256,6 +263,15 @@ export const browserCatalog: CatalogService & { download: typeof download } = {
   session: async () => ({ user: login() ? await api(userSchema, "/user") : null }),
   authorize,
   feed,
+  async trending(signal) {
+    if (!login()) return [];
+    try {
+      return (await api(catalogPage(toneSchema), "/tones/trending", {}, signal)).data;
+    } catch (error) {
+      if (error instanceof SignInRequired) return [];
+      throw error;
+    }
+  },
   tone: id => api(toneSchema, `/tones/${id}`),
   models,
   download,

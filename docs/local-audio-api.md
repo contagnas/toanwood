@@ -99,21 +99,29 @@ include an `error` string. Poll `/state` for playback and diagnostics updates.
 | Method and path | Result |
 | --- | --- |
 | `GET /hello` | Public discovery, including `app: "toanwood"` and `version: 1` |
-| `GET /state` | Rig names, scenes, selected captures, routing, levels, analysis and scan results |
+| `GET /state` | Rig names, scenes, the selected graph and node captures, routing, levels, analysis and scan results |
 | `GET /devices?backend=default` | Native backend names and the devices for the requested backend |
 | `POST /control` | Apply a control action and return the updated state |
-| `POST /capture?preset=0&scene=0&slot=1&name=example.nam` | Import the raw NAM or WAV body using `application/octet-stream` |
+| `POST /capture?preset=0&scene=0&slot=1&node=amp&name=example.nam` | Import the raw NAM or WAV body into a graph node using `application/octet-stream` |
 | `GET /catalog/session` | TONE3000 account and pending authorization status |
-| `POST /catalog/authorize` | Return the TONE3000 sign-in URL. Supply slot and architecture for the external picker |
+| `GET /catalog/trending` | One page of trending TONE3000 tones across all gear types for a signed-in account |
+| `POST /catalog/authorize` | Return the TONE3000 sign-in URL. Supply architecture to open the external picker, with an optional slot to restrict it |
 | `POST /catalog/cancel`, `POST /catalog/signout` | Cancel authorization or remove the saved account |
-| `GET /catalog/feed`, `/catalog/tone`, `/catalog/models` | Bounded catalog lists, tone details and model variants |
-| `POST /catalog/apply` | Download and load a model using `preset`, `scene`, `slot`, `tone` and `model` IDs |
+| `GET /catalog/feed`, `/catalog/tone`, `/catalog/models` | Bounded catalog lists, tone details and model variants. Feed accepts an optional slot |
+| `POST /catalog/apply` | Download and load a model using `preset`, `scene`, `node`, `slot`, `tone` and `model` IDs |
 
 Control actions use an `action` field. They include `play`, `stop`, `route`
 with a `config` object, `levels` with `input_db`, `output_db` and `muted`,
-`rig` with `preset` and `scene`, `copy`, `rename`, `clear`, `amp_kind`,
-`reverb_mix`, `analysis`, `scan`, and `cancel_scan`. Rig, scene, slot and
-channel indices are zero-based. The slot order is pedal, amp, cabinet, reverb.
+`rig` with `preset` and `scene`, `copy`, `rename`, `graph`, `clear`,
+`analysis`, `scan`, and `cancel_scan`. Use `graph` with `preset`, `scene`,
+and a `graph` object containing `nodes` and `edges`. Graphs are directed and
+acyclic with fixed `__input__` and `__output__` IDs. Each node can include an
+`{x, y}` position. Changes to positions alone keep the playing graph intact.
+Use `node` with `clear`, imports, and catalog operations to target an effect
+instance. Use `slot=1` for NAM, `slot=2` for a cabinet IR, or `slot=3` for
+a reverb IR. To create a node and load its capture in one operation, prefix
+the raw capture with the graph JSON and supply its byte count as `graph_bytes`.
+For a TONE3000 download, pass the optional `graph` in the JSON body.
 The API transmits controls, files and measurements. Guitar capture, DSP and
 playback stay on the machine running the audio server.
 
@@ -125,7 +133,8 @@ SHA-256 digest. To update the library, publish the new files as GitHub Release
 assets and update the pinned release URL, filenames, and digests.
 
 The Nix build runs the Bazel-built tool over the embedded NAM metadata and WAV
-RIFF INFO tags. Caddy serves the generated `/starter-tones/catalog.json` and
+RIFF INFO tags. The index includes gear categories for the NAM library. Caddy
+serves the generated `/starter-tones/catalog.json` and
 the selected capture at `/starter-tones/files/<sha256>.<ext>`. Both paths allow
 cross-origin reads from ToanWood Local. Content-addressed files stay available
 across releases for pickers that are already open.
