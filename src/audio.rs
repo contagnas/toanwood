@@ -187,7 +187,20 @@ impl Default for Config {
         }
     }
 }
+#[derive(PartialEq, Eq)]
+struct DeviceRoute<'a> {
+    host: cpal::HostId,
+    input: &'a str,
+    output: &'a str,
+    input_channels: usize,
+    output_channels: usize,
+    buffer_frames: u32,
+}
+
 impl Config {
+    pub fn same_route(&self, other: &Self) -> bool {
+        matches!((self.route(), other.route()), (Ok(first), Ok(second)) if first == second)
+    }
     /// Automatic mode follows qualified device IDs; it does not probe or open devices.
     fn resolved_host_id(&self) -> Result<cpal::HostId> {
         let input = self
@@ -232,13 +245,17 @@ impl Config {
         Ok(self.resolved_host_id()?.name().to_owned())
     }
     pub fn validate(&self) -> Result<()> {
+        self.route().map(|_| ())
+    }
+
+    fn route(&self) -> Result<DeviceRoute<'_>> {
         if !(1..=32).contains(&self.input_channels) || !(1..=32).contains(&self.output_channels) {
             return Err("channel counts must be between 1 and 32".into());
         }
         if self.channel >= self.input_channels {
             return Err("selected input channel exceeds input channel count".into());
         }
-        if self.latency_us > 100000 {
+        if self.latency_us > MAX_EXTRA_LATENCY_US {
             return Err("extra buffering must be between 0 and 100 ms".into());
         }
         if !(32..=8192).contains(&self.buffer_frames) {
@@ -250,8 +267,51 @@ impl Config {
         {
             return Err("enter a backend and input/output device names or IDs".into());
         }
-        self.resolved_host_id()?;
-        Ok(())
+        Ok(DeviceRoute {
+            host: self.resolved_host_id()?,
+            input: &self.input,
+            output: &self.output,
+            input_channels: self.input_channels,
+            output_channels: self.output_channels,
+            buffer_frames: self.buffer_frames,
+        })
+    }
+}
+
+pub fn device_busy(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<cpal::Error>()
+        .is_some_and(|error| error.kind() == cpal::ErrorKind::DeviceBusy)
+}
+
+struct Monitor {
+    input_channel: AtomicU32,
+    extra_frames: AtomicU32,
+    clock: Instant,
+    ready_since_us: AtomicU64,
+}
+
+const MAX_EXTRA_LATENCY_US: u32 = 100_000;
+
+fn latency_frames(us: u32) -> u32 {
+    (u64::from(us) * u64::from(SAMPLE_RATE) / 1_000_000) as u32
+}
+
+impl Monitor {
+    fn new(channel: usize, extra_frames: usize) -> Self {
+        Self {
+            input_channel: AtomicU32::new(channel as u32),
+            extra_frames: AtomicU32::new(extra_frames as u32),
+            clock: Instant::now(),
+            ready_since_us: AtomicU64::new(0),
+        }
+    }
+
+    fn update(&self, config: &Config) {
+        self.input_channel
+            .store(config.channel as u32, Ordering::Relaxed);
+        self.extra_frames
+            .store(latency_frames(config.latency_us), Ordering::Relaxed);
     }
 }
 
@@ -289,6 +349,10 @@ pub struct Meters {
     pub input_buffer: AtomicU32,
     pub output_buffer: AtomicU32,
     pub callback_peak_us: AtomicU32,
+    pub processing_peak_us: AtomicU32,
+    pub input_wait_peak_us: AtomicU32,
+    pub realtime_denied: AtomicU64,
+    worker_policy: AtomicU32,
     pub capture_queued: AtomicU32,
     pub playback_queued: AtomicU32,
     capture_overflow: AtomicBool,
@@ -310,10 +374,18 @@ pub struct MeterSnapshot {
     pub input_buffer: u32,
     pub output_buffer: u32,
     pub callback_peak_us: u32,
+    pub processing_peak_us: u32,
+    pub input_wait_peak_us: u32,
+    pub realtime_denied: u64,
+    pub worker_policy: &'static str,
+    pub capture_queued: u32,
+    pub playback_queued: u32,
     pub queued_frames: u32,
 }
 impl Meters {
     pub fn snapshot(&self) -> MeterSnapshot {
+        let capture_queued = self.capture_queued.load(Ordering::Relaxed);
+        let playback_queued = self.playback_queued.load(Ordering::Relaxed);
         MeterSnapshot {
             input_peak: f32::from_bits(self.input_peak.load(Ordering::Relaxed)),
             input_peaks: std::array::from_fn(|index| {
@@ -332,8 +404,17 @@ impl Meters {
             input_buffer: self.input_buffer.load(Ordering::Relaxed),
             output_buffer: self.output_buffer.load(Ordering::Relaxed),
             callback_peak_us: self.callback_peak_us.load(Ordering::Relaxed),
-            queued_frames: self.capture_queued.load(Ordering::Relaxed)
-                + self.playback_queued.load(Ordering::Relaxed),
+            processing_peak_us: self.processing_peak_us.load(Ordering::Relaxed),
+            input_wait_peak_us: self.input_wait_peak_us.load(Ordering::Relaxed),
+            realtime_denied: self.realtime_denied.load(Ordering::Relaxed),
+            worker_policy: match self.worker_policy.load(Ordering::Relaxed) {
+                1 => "round_robin",
+                2 => "realtime_denied",
+                _ => "default",
+            },
+            capture_queued,
+            playback_queued,
+            queued_frames: capture_queued + playback_queued,
         }
     }
 }
@@ -387,7 +468,7 @@ fn sample_rank(format: cpal::SampleFormat) -> u8 {
 struct Capture {
     queue: HeapProd<f32>,
     channels: usize,
-    channel: usize,
+    monitor: Arc<Monitor>,
     meters: Arc<Meters>,
     wake: Option<thread::Thread>,
     analysis: Option<crate::analysis::Tap>,
@@ -400,14 +481,15 @@ impl Capture {
         self.meters
             .input_buffer
             .store((data.len() / self.channels) as u32, Ordering::Relaxed);
+        let channel = self.monitor.input_channel.load(Ordering::Relaxed) as usize;
         let mut peaks = [0.0f32; 32];
         let mut overflow = false;
         let analyse = self.analysis.as_mut().is_some_and(|tap| tap.begin());
         for frame in data.chunks_exact(self.channels) {
-            let raw = f32::from_sample(frame[self.channel]);
+            let raw = f32::from_sample(frame[channel]);
             let sample = if raw.is_finite() { raw } else { 0.0 };
             for (index, raw) in frame.iter().enumerate() {
-                let value = if index == self.channel {
+                let value = if index == channel {
                     sample
                 } else {
                     f32::from_sample(*raw)
@@ -424,7 +506,7 @@ impl Capture {
         }
         self.meters
             .input_peak
-            .store(peaks[self.channel].to_bits(), Ordering::Relaxed);
+            .store(peaks[channel].to_bits(), Ordering::Relaxed);
         for (meter, peak) in self
             .meters
             .input_peaks
@@ -434,9 +516,19 @@ impl Capture {
         {
             meter.store(peak.to_bits(), Ordering::Relaxed);
         }
+        let queued = self.queue.occupied_len();
         self.meters
             .capture_queued
-            .store(self.queue.occupied_len() as u32, Ordering::Relaxed);
+            .store(queued as u32, Ordering::Relaxed);
+        if queued >= BLOCK && self.monitor.ready_since_us.load(Ordering::Relaxed) == 0 {
+            let ready = self.monitor.clock.elapsed().as_micros() as u64 + 1;
+            let _ = self.monitor.ready_since_us.compare_exchange(
+                0,
+                ready,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
         if overflow {
             self.meters.capture_overflow.store(true, Ordering::Release);
             self.meters.capture_drops.fetch_add(1, Ordering::Relaxed);
@@ -458,6 +550,7 @@ struct Processor {
     controls: Arc<Controls>,
     meters: Arc<Meters>,
     input_budget: usize,
+    monitor: Arc<Monitor>,
     input_gain: f32,
 }
 impl Processor {
@@ -469,6 +562,7 @@ impl Processor {
             // A full queue contains samples from before the stall. Discard it
             // entirely and wait for fresh capture, rather than replay old audio.
             self.queue.skip(self.queue.occupied_len());
+            self.monitor.ready_since_us.store(0, Ordering::Relaxed);
             self.meters.capture_queued.store(0, Ordering::Relaxed);
             return false;
         }
@@ -479,7 +573,8 @@ impl Processor {
         } else {
             self.input_budget
         }
-        .max(BLOCK);
+        .max(BLOCK)
+            + self.monitor.extra_frames.load(Ordering::Relaxed) as usize;
         let stale = self.queue.occupied_len().saturating_sub(budget);
         if stale > 0 {
             self.queue.skip(stale);
@@ -490,6 +585,15 @@ impl Processor {
             return false;
         }
         let started = Instant::now();
+        let ready = self.monitor.ready_since_us.swap(0, Ordering::Relaxed);
+        if ready != 0 {
+            let wait = (started.duration_since(self.monitor.clock).as_micros() + 1)
+                .saturating_sub(u128::from(ready))
+                .min(u128::from(u32::MAX)) as u32;
+            self.meters
+                .input_wait_peak_us
+                .fetch_max(wait, Ordering::Relaxed);
+        }
         let input_target = db(f32::from_bits(
             self.controls.input_db.load(Ordering::Relaxed),
         ));
@@ -521,8 +625,13 @@ impl Processor {
         self.meters
             .playback_queued
             .store(self.output.occupied_len() as u32, Ordering::Relaxed);
+        let elapsed = started.elapsed();
+        self.meters.processing_peak_us.fetch_max(
+            elapsed.as_micros().min(u32::MAX as u128) as u32,
+            Ordering::Relaxed,
+        );
         self.meters.cpu_percent.store(
-            (started.elapsed().as_secs_f32() * SAMPLE_RATE as f32 / BLOCK as f32 * 100.0).to_bits(),
+            (elapsed.as_secs_f32() * SAMPLE_RATE as f32 / BLOCK as f32 * 100.0).to_bits(),
             Ordering::Relaxed,
         );
         self.meters.blocks.fetch_add(1, Ordering::Relaxed);
@@ -536,7 +645,8 @@ struct Playback {
     queue: HeapCons<[f32; 2]>,
     controls: Arc<Controls>,
     meters: Arc<Meters>,
-    extra_frames: usize,
+    monitor: Arc<Monitor>,
+    last_extra_frames: u32,
     primed: bool,
     output_gain: f32,
     fade: f32,
@@ -572,7 +682,13 @@ impl Playback {
             return;
         }
         let available = self.queue.occupied_len();
-        let target = frames + self.extra_frames;
+        let extra = self.monitor.extra_frames.load(Ordering::Relaxed);
+        if extra > self.last_extra_frames {
+            self.primed = false;
+            self.fade = 0.0;
+        }
+        self.last_extra_frames = extra;
+        let target = frames + extra as usize;
         // Allow two engine blocks of scheduling jitter, without forcing a
         // startup delay or letting the queue grow without bound.
         let stale = available.saturating_sub(target + 2 * BLOCK);
@@ -648,18 +764,35 @@ enum GraphUpdate {
     ReverbMix(f32, mpsc::SyncSender<()>),
 }
 
+#[cfg(target_os = "linux")]
+fn configure_worker_scheduling(meters: &Meters) {
+    // SAFETY: The C count/time fields in sched_param accept zero. This sets
+    // scheduling on the calling worker only. Linux can deny promotion.
+    let result = unsafe {
+        let policy = libc::SCHED_RR;
+        let mut param: libc::sched_param = std::mem::zeroed();
+        param.sched_priority = libc::sched_get_priority_min(policy);
+        libc::pthread_setschedparam(libc::pthread_self(), policy, &param)
+    };
+    meters
+        .worker_policy
+        .store(if result == 0 { 1 } else { 2 }, Ordering::Relaxed);
+}
+
 struct DspWorker {
     meters: Arc<Meters>,
     thread: Option<JoinHandle<()>>,
-    updates: mpsc::Sender<GraphUpdate>,
+    updates: mpsc::SyncSender<GraphUpdate>,
 }
 impl DspWorker {
     fn start(mut processor: Processor) -> Result<Self> {
         let meters = Arc::clone(&processor.meters);
-        let (updates, pending) = mpsc::channel();
+        let (updates, pending) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("toanwood-dsp".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                configure_worker_scheduling(&processor.meters);
                 // Also notify the control worker if processing ever panics.
                 struct StopOnDrop(Arc<Meters>);
                 impl Drop for StopOnDrop {
@@ -669,7 +802,7 @@ impl DspWorker {
                 }
                 let _guard = StopOnDrop(Arc::clone(&processor.meters));
                 while !processor.meters.stopped.load(Ordering::Relaxed) {
-                    for update in pending.try_iter() {
+                    if let Ok(update) = pending.try_recv() {
                         match update {
                             GraphUpdate::Replace(graph, retired) => {
                                 if processor.transition.is_none() {
@@ -729,7 +862,10 @@ fn on_error(
             meters.backend_xruns.fetch_add(1, Ordering::Relaxed);
             meters.xruns.fetch_add(1, Ordering::Relaxed);
         }
-        cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied => {}
+        cpal::ErrorKind::DeviceChanged => {}
+        cpal::ErrorKind::RealtimeDenied => {
+            meters.realtime_denied.fetch_add(1, Ordering::Relaxed);
+        }
         _ => {
             let _ = errors.try_send(error);
             meters.stopped.store(true, Ordering::Relaxed);
@@ -797,6 +933,8 @@ pub struct Player {
     errors: mpsc::Receiver<cpal::Error>,
     pub controls: Arc<Controls>,
     pub meters: Arc<Meters>,
+    monitor: Arc<Monitor>,
+    input_channels: usize,
 }
 impl Player {
     pub fn start(config: Config, graph: Graph) -> Result<Self> {
@@ -809,15 +947,18 @@ impl Player {
         graph: Graph,
         controls: Arc<Controls>,
     ) -> Result<Self> {
-        config.validate()?;
-        let host = cpal::host_from_id(config.resolved_host_id()?)?;
-        let input = device(&host, &config.input, true)?;
-        let output = device(&host, &config.output, false)?;
+        let route = config.route()?;
+        let host = cpal::host_from_id(route.host)?;
+        let input = device(&host, route.input, true)?;
+        let output = device(&host, route.output, false)?;
         let (input_config, input_format) =
-            stream_config(&input, true, config.input_channels, config.buffer_frames)?;
+            stream_config(&input, true, route.input_channels, route.buffer_frames)?;
         let (output_config, output_format) =
-            stream_config(&output, false, config.output_channels, config.buffer_frames)?;
-        let extra_frames = config.latency_us as usize * SAMPLE_RATE as usize / 1_000_000;
+            stream_config(&output, false, route.output_channels, route.buffer_frames)?;
+        let monitor = Arc::new(Monitor::new(
+            config.channel,
+            latency_frames(config.latency_us) as usize,
+        ));
         let negotiated_frames = [&input_config, &output_config]
             .iter()
             .map(|c| match c.buffer_size {
@@ -828,7 +969,8 @@ impl Player {
             .unwrap();
         // Capacity accommodates callback changes without imposing queue delay.
         // Consumers discard stale data against much smaller monitoring budgets.
-        let capacity = 2 * (negotiated_frames.max(8192) + extra_frames + BLOCK);
+        let capacity = 2
+            * (negotiated_frames.max(8192) + latency_frames(MAX_EXTRA_LATENCY_US) as usize + BLOCK);
         let (producer, consumer) = HeapRb::<f32>::new(capacity).split();
         let (processed, ready) = HeapRb::<[f32; 2]>::new(capacity).split();
         let meters = Arc::new(Meters::default());
@@ -841,7 +983,7 @@ impl Player {
         let mut capture = Capture {
             queue: producer,
             channels: config.input_channels,
-            channel: config.channel,
+            monitor: Arc::clone(&monitor),
             meters: Arc::clone(&meters),
             wake: None,
             analysis,
@@ -855,13 +997,15 @@ impl Player {
             controls: Arc::clone(&controls),
             meters: Arc::clone(&meters),
             input_budget: negotiated_frames + BLOCK,
+            monitor: Arc::clone(&monitor),
             input_gain: 1.0,
         };
         let mut playback = Playback {
             queue: ready,
             controls: Arc::clone(&controls),
             meters: Arc::clone(&meters),
-            extra_frames,
+            monitor: Arc::clone(&monitor),
+            last_extra_frames: latency_frames(config.latency_us),
             primed: false,
             output_gain: if controls.mute.load(Ordering::Relaxed) {
                 0.0
@@ -907,7 +1051,16 @@ impl Player {
             errors,
             controls,
             meters,
+            monitor,
+            input_channels: config.input_channels,
         })
+    }
+    pub fn update_monitor(&self, config: &Config) -> Result<()> {
+        if config.channel >= self.input_channels || config.latency_us > MAX_EXTRA_LATENCY_US {
+            return Err("Live monitor settings exceed the current device limits".into());
+        }
+        self.monitor.update(config);
+        Ok(())
     }
     pub fn replace_graph(&self, graph: Graph) -> Result<()> {
         let (retired, old) = mpsc::sync_channel(1);
@@ -985,11 +1138,12 @@ mod tests {
         let controls = Arc::new(Controls::default());
         controls.set_output(0.0);
         let meters = Arc::new(Meters::default());
+        let monitor = Arc::new(Monitor::new(1, extra_frames));
         (
             Capture {
                 queue: producer,
                 channels: 2,
-                channel: 1,
+                monitor: Arc::clone(&monitor),
                 meters: Arc::clone(&meters),
                 wake: None,
                 analysis: None,
@@ -1003,13 +1157,15 @@ mod tests {
                 controls: Arc::clone(&controls),
                 meters: Arc::clone(&meters),
                 input_budget: 8192,
+                monitor: Arc::clone(&monitor),
                 input_gain: 1.0,
             },
             Playback {
                 queue: ready,
                 controls,
                 meters,
-                extra_frames,
+                monitor,
+                last_extra_frames: extra_frames as u32,
                 primed: false,
                 output_gain: 1.0,
                 fade: 1.0,
@@ -1106,7 +1262,8 @@ mod tests {
                     while processor.step() {}
                 }
                 // This test checks adaptation, not live backlog trimming.
-                playback.extra_frames = 2048;
+                playback.monitor.extra_frames.store(2048, Ordering::Relaxed);
+                playback.last_extra_frames = 2048;
                 playback.primed = true;
                 let mut offset = 0;
                 for frames in [7, 83, 256, 1, 513, 119, 1069] {
@@ -1121,6 +1278,34 @@ mod tests {
         }
         assert_eq!(playback.meters.snapshot().xruns, 0);
     }
+    #[test]
+    fn live_monitor_settings_preserve_route_and_capture_through_jitter() {
+        let route = Config::default();
+        let monitor = Config {
+            channel: 1,
+            latency_us: 10_000,
+            ..route.clone()
+        };
+        assert!(route.same_route(&monitor));
+        assert!(!route.same_route(&Config {
+            buffer_frames: 256,
+            ..route.clone()
+        }));
+        assert_eq!(latency_frames(MAX_EXTRA_LATENCY_US), 4800);
+
+        let (mut capture, mut processor, mut playback) = adapter(0);
+        capture.monitor.update(&monitor);
+        for i in 1..=3 {
+            let input = std::array::from_fn::<_, { BLOCK * 2 }, _>(|n| {
+                if n % 2 == 0 { 0.0 } else { i as f32 * 0.125 }
+            });
+            capture.write(&input);
+        }
+        assert!(processor.step());
+        assert_eq!(playback.queue.try_pop().unwrap()[0], 0.125);
+        assert_eq!(playback.meters.snapshot().capture_drops, 0);
+    }
+
     #[test]
     fn startup_underrun_and_reprime_are_bounded_and_silent() {
         let (mut capture, mut processor, mut playback) = adapter(BLOCK);

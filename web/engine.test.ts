@@ -1,10 +1,115 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod/mini";
 import { createBrowserEngine } from "./browser.ts";
-import { createNativeEngine } from "./local-server.ts";
+import { createNativeEngine, nativeStateSchema } from "./local-server.ts";
+import { createInputMeters } from "./inputs.ts";
+import { BLOCK } from "./worklet-types.ts";
 import { defaultConfig, type BrowserRig, type Model, type Tone } from "./types.ts";
+
+await test("the native contract preserves distinct requested and active rigs", async () => {
+  const fixture: unknown = JSON.parse(await readFile(new URL("./native-state.json", import.meta.url), "utf8"));
+  const state = nativeStateSchema.parse(fixture);
+  assert.equal(state.preset, 1);
+  assert.deepEqual(state.active_rig, { preset: 0, scene: 0, revision: 12 });
+  assert.equal(state.active_config?.buffer_frames, 128);
+  assert.equal(state.input_db, 3);
+  assert.equal(state.output_db, -10);
+  assert.equal(state.muted, true);
+});
+
+await test("the worklet produces complete audio within each render call", async t => {
+  let port: MessagePort;
+  Object.defineProperties(globalThis, {
+    AudioWorkletProcessor: { configurable: true, value: class { readonly port = port; } },
+    registerProcessor: { configurable: true, value: () => {} },
+  });
+  const { ToanWoodProcessor } = await import("./worklet.ts");
+  const wasm = await readFile(new URL("../browser_dsp.wasm", import.meta.url));
+  const module = new WebAssembly.Module(Uint8Array.from(wasm));
+  const { port1, port2 } = new MessageChannel();
+  t.after(() => { port1.close(); port2.close(); });
+  port = port1;
+  const status: unknown[] = [];
+  port2.onmessage = (message: MessageEvent<unknown>) => status.push(message.data);
+  const processor = new ToanWoodProcessor({ processorOptions: {
+    module, captures: [], lite: [], preset: 0, ampMode: 0, mix: 0.22, trim: 0, level: -12, mute: 0,
+  } });
+  await until(() => status.length > 0);
+  assert.deepEqual(status[0], { ready: true });
+  for (const quantum of [BLOCK, 2 * BLOCK, 4 * BLOCK, 8 * BLOCK]) {
+    const source = Float32Array.from({ length: quantum }, (_, i) => (i + 1) / 4096);
+    const left = new Float32Array(quantum);
+    const right = new Float32Array(quantum);
+    assert.equal(processor.process([[source]], [[left, right]], {}), true);
+    for (const [i, sample] of source.entries()) {
+      assert(Math.abs((left[i] ?? 0) - sample * 10 ** (-12 / 20)) < 1e-6);
+    }
+    assert.deepEqual(left, right);
+  }
+  assert.equal(processor.process([], [[new Float32Array(192), new Float32Array(192)]], {}), false);
+  await until(() => status.some(item => z.object({ error: z.string() }).safeParse(item).success));
+});
+
+await test("reconnecting the same input retries its meter probe", async t => {
+  class Track extends EventTarget {
+    readyState = "live";
+    getSettings() { return { channelCount: 1 }; }
+    stop() { this.readyState = "ended"; }
+  }
+  const tracks = new Map<string, Track>();
+  const node = { connect() {}, disconnect() {}, getFloatTimeDomainData(samples: Float32Array) { samples.fill(0.1); } };
+  const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const previousContext = Object.getOwnPropertyDescriptor(globalThis, "AudioContext");
+  t.after(() => {
+    if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
+    if (previousContext) Object.defineProperty(globalThis, "AudioContext", previousContext);
+    else Reflect.deleteProperty(globalThis, "AudioContext");
+  });
+  Object.defineProperties(globalThis, {
+    navigator: { configurable: true, value: { mediaDevices: {
+      getUserMedia({ audio }: { audio: { deviceId?: { exact: string } } }) {
+        const track = new Track();
+        tracks.set(audio.deviceId?.exact ?? "", track);
+        return Promise.resolve({ getAudioTracks: () => [track], getTracks: () => [track] });
+      },
+    } } },
+    AudioContext: { configurable: true, value: class {
+      readonly state = "running";
+      createMediaStreamSource() { return node; }
+      createChannelSplitter() { return node; }
+      createAnalyser() { return { ...node, fftSize: 0 }; }
+      close() { return Promise.resolve(); }
+    } },
+  });
+  const usb: MediaDeviceInfo = { kind: "audioinput", deviceId: "usb", groupId: "", label: "USB", toJSON: () => ({}) };
+  let level = 0;
+  let unavailable = false;
+  const meters = createInputMeters({
+    refreshDevices: () => Promise.resolve(), selected: () => ({ input: "usb", channel: 0 }),
+    publish(inputs) {
+      const selected = inputs.find(input => input.id === "usb");
+      level = selected?.levels[0] ?? 0;
+      unavailable = selected?.unavailable ?? false;
+    },
+  });
+  t.after(() => meters.stopScan());
+  meters.setDevices([usb]);
+  await meters.startScan();
+  await until(() => level > 0);
+  const original = tracks.get("usb");
+  assert(original);
+  original.stop();
+  original.dispatchEvent(new Event("ended"));
+  assert.equal(unavailable, true);
+  meters.setDevices([]);
+  meters.setDevices([usb]);
+  await until(() => level > 0);
+  assert.notEqual(tracks.get("usb"), original);
+  assert.equal(unavailable, false);
+});
 
 const origin = "http://127.0.0.1:44100";
 const token = "a".repeat(64);
@@ -16,6 +121,7 @@ function state(channel = 0, muted = false, scanStatus: string | null = null) {
     error: null, storage_error: null, input_db: 0, output_db: -12, muted, preset: 0, scene: 0,
     rigs: [{ name: "Dry", scenes: ["Dry"] }], captures: [null, null, null, null], standard_chain: true,
     amp_kind: null, stock_amp: null, stock_room: false, reverb_mix: null, meters: null, active_config: null,
+    active_rig: { preset: 0, scene: 0, revision: 1 }, rig_revision: 1,
     analysis: { enabled: false, reference: 440, chord: null, pitch: null },
     scan: { running: false, reports: [], status: scanStatus },
   };
@@ -103,10 +209,10 @@ await test("native snapshots cannot regress a committed route, and mute bypasses
   await until(() => catalogRequested);
   await engine.control({ action: "levels", input_db: 0, output_db: -12, muted: true });
   assert.deepEqual(muting, [true]);
-  assert.equal(engine.store.get().muted, true);
+  assert.equal(engine.store.get().levels?.muted, true);
   download.resolve(Response.json(state(1)));
   await result;
-  assert.equal(engine.store.get().muted, true);
+  assert.equal(engine.store.get().levels?.muted, true);
 
   const levelsResponse = defer<Response>();
   heldLevels = levelsResponse;
@@ -118,12 +224,12 @@ await test("native snapshots cannot regress a committed route, and mute bypasses
   levelsResponse.resolve(Response.json(state(1, false)));
   await Promise.all([first, superseded, latest]);
   assert.deepEqual(muting, [true, false, false]);
-  assert.equal(engine.store.get().muted, false);
+  assert.equal(engine.store.get().levels?.muted, false);
 
   devices = ["usb"];
   current = state(1, true, "Input scan complete.");
-  await until(() => engine.store.get().inputs.some(input => input.id === "usb"));
-  assert.equal(engine.store.get().inputs.some(input => input.id === "input"), false);
+  await until(() => engine.telemetry.get().inputs.some(input => input.id === "usb"));
+  assert.equal(engine.telemetry.get().inputs.some(input => input.id === "input"), false);
   assert.equal(engine.store.get().outputs.some(output => output.id === "usb"), true);
 });
 
@@ -160,11 +266,42 @@ await test("a delayed browser audition cannot replace a manual import and save f
   assert.equal(engine.store.get().captures[1]?.name, "manual.nam");
   assert.match(engine.store.get().storage_error ?? "", /Could not save this rig/);
   allowSave = true;
-  await engine.control({ action: "retry_storage" });
+  await engine.retryStorage();
   assert.equal(engine.store.get().storage_error, null);
   await engine.close();
   const reloaded = createBrowserEngine(storage);
   t.after(() => reloaded.close());
   await reloaded.start();
   assert.equal(reloaded.store.get().captures[1]?.name, "manual.nam");
+});
+
+await test("switching a browser variant preserves the selected size and amp type", async t => {
+  setupBrowser(new Map([["toanwood.tone3000", JSON.stringify({
+    access_token: "access", refresh_token: "refresh", expires_in: 120, expiresAt: Date.now() + 120000,
+  })]]));
+  const modelBytes = JSON.stringify({ architecture: "SlimmableContainer", config: { submodels: [{}, {}] } });
+  const tone: Tone = { id: 1, title: "Tone", user: { username: "test" }, format: "nam", gear: "amp" };
+  const first: Model = { id: 11, name: "Clean", model_url: "https://www.tone3000.com/clean" };
+  const next: Model = { id: 12, name: "Crunch", model_url: "https://www.tone3000.com/crunch" };
+  const target = { preset: 1, scene: 0 };
+  const signal = new AbortController().signal;
+  let saved: BrowserRig | undefined;
+  t.mock.method(globalThis, "fetch", () => Promise.resolve(new Response(modelBytes)));
+  const storage = {
+    load: () => Promise.resolve(saved),
+    save: (rig: BrowserRig) => { saved = rig; return Promise.resolve(); },
+  };
+  const engine = createBrowserEngine(storage);
+  t.after(() => engine.close());
+  await engine.start();
+  await engine.applyTone(1, tone, first, target, signal);
+  assert.equal(engine.store.get().captures[1]?.size, "full");
+  await engine.control({ ...target, action: "nam_size", slot: 1, size: "lite" });
+  await engine.control({ ...target, action: "amp_kind", kind: "amp_and_cab" });
+  await engine.applyTone(1, tone, next, target, signal, first.id);
+  assert.equal(engine.store.get().captures[1]?.source?.modelId, next.id);
+  assert.equal(engine.store.get().captures[1]?.size, "lite");
+  assert.equal(engine.store.get().amp_kind, "amp_and_cab");
+  await assert.rejects(engine.applyTone(1, tone, next, target, signal, first.id), /capture changed/);
+  assert.equal(saved?.captures[1]?.size, "lite");
 });

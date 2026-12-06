@@ -191,7 +191,8 @@ async function authorize(signal: AbortSignal, selection?: CatalogSelection) {
     }
     if (callback.canceled) return null;
     if (callback.error || !callback.code) throw new Error("TONE3000 sign-in did not finish.");
-    return callback.toneId && /^\d+$/.test(callback.toneId) ? callback.toneId : null;
+    const id = callback.toneId && /^\d+$/.test(callback.toneId) ? Number(callback.toneId) : 0;
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
   } finally {
     channel.close();
     popup.close();

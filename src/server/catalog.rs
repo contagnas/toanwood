@@ -19,7 +19,12 @@ use toanwood::{
     preset::{CaptureImport, CaptureSource, RigSlot},
 };
 
-type Connection = Option<(Client, User, Option<u64>)>;
+struct ConnectedAccount {
+    client: Client,
+    user: User,
+}
+
+type Connection = Option<(ConnectedAccount, Option<u64>)>;
 
 struct Pending {
     result: mpsc::Receiver<Result<Connection>>,
@@ -28,8 +33,7 @@ struct Pending {
 
 #[derive(Default)]
 struct State {
-    client: Option<Client>,
-    user: Option<User>,
+    account: Option<ConnectedAccount>,
     selected_tone: Option<u64>,
     pending: Option<Pending>,
     error: Option<String>,
@@ -42,18 +46,17 @@ impl State {
             Ok(result) => {
                 self.pending = None;
                 match result {
-                    Ok(Some((client, user, tone))) => {
-                        if let Some(previous) = &self.client
-                            && let Err(error) = previous.forget()
+                    Ok(Some((account, tone))) => {
+                        if let Some(previous) = &self.account
+                            && let Err(error) = previous.client.forget()
                         {
                             self.error = Some(error.to_string());
                             return;
                         }
                         if let Some(store) = store {
-                            client.remember(store.clone());
+                            account.client.remember(store.clone());
                         }
-                        self.client = Some(client);
-                        self.user = Some(user);
+                        self.account = Some(account);
                         self.selected_tone = tone;
                         self.error = None;
                     }
@@ -112,8 +115,9 @@ struct Authorize {
 pub struct Apply {
     #[serde(flatten)]
     pub target: Target,
-    tone: u64,
+    pub tone: u64,
     model: u64,
+    pub expected_model: Option<u64>,
 }
 
 fn architecture(value: &str) -> Result<Architecture> {
@@ -149,7 +153,7 @@ impl Catalog {
                     return Ok(None);
                 }
                 let user = client.user()?;
-                Ok(Some((client, user, None)))
+                Ok(Some((ConnectedAccount { client, user }, None)))
             });
         }
         Self {
@@ -163,8 +167,9 @@ impl Catalog {
         let mut state = self.state.lock().unwrap();
         state.poll(self.store.as_ref());
         state
-            .client
-            .clone()
+            .account
+            .as_ref()
+            .map(|account| account.client.clone())
             .ok_or_else(|| "Sign in to TONE3000 first.".into())
     }
 
@@ -197,8 +202,9 @@ impl Catalog {
                 let mut state = self.state.lock().unwrap();
                 state.poll(self.store.as_ref());
                 Ok(json!({
-                    "busy": state.pending.is_some(), "user": state.user, "tone_id": state.selected_tone,
-                    "error": state.error.as_ref().cloned().or_else(|| state.client.as_ref()?.login_error()),
+                    "busy": state.pending.is_some(), "user": state.account.as_ref().map(|account| &account.user),
+                    "tone_id": state.selected_tone,
+                    "error": state.error.as_ref().cloned().or_else(|| state.account.as_ref()?.client.login_error()),
                 }))
             }
             (Method::Post, "/catalog/authorize") => {
@@ -220,7 +226,7 @@ impl Catalog {
                     if cancel.load(Ordering::Relaxed) {
                         return Ok(None);
                     }
-                    Ok(Some((client, user, tone)))
+                    Ok(Some((ConnectedAccount { client, user }, tone)))
                 })?;
                 Ok(json!({"url": url}))
             }
@@ -231,8 +237,8 @@ impl Catalog {
             (Method::Post, "/catalog/signout") => {
                 let mut state = self.state.lock().unwrap();
                 state.cancel();
-                if let Some(client) = &state.client {
-                    client.forget()?;
+                if let Some(account) = &state.account {
+                    account.client.forget()?;
                 }
                 if let Some(store) = &self.store {
                     store.forget()?;

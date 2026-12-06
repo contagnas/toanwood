@@ -18,12 +18,20 @@
           # Bazel's test harness and Node launchers use these pinned utilities.
           # Compiler and SDK discovery still has no host programs on PATH.
           toolPath = pkgs.lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.gnugrep pkgs.gnused pkgs.findutils ];
+          nativeTestRunner = pkgs.writeShellScript "toanwood-native-test-runner" ''
+            if ${pkgs.binutils-unwrapped}/bin/readelf -l "$1" 2>/dev/null \
+              | ${pkgs.gnugrep}/bin/grep -q 'Requesting program interpreter:'; then
+              exec ${pkgs.stdenv.cc.bintools.dynamicLinker} \
+                --library-path ${nixpkgs.lib.makeLibraryPath (runtimeLibrariesFor pkgs)} "$@"
+            fi
+            exec "$@"
+          '';
           bazelrc = pkgs.writeText "toanwood-nix.bazelrc" ''
             build --shell_executable=${pkgs.bash}/bin/bash
             build --action_env=PATH=${toolPath}
             build --host_action_env=PATH=${toolPath}
             test --test_env=PATH=${toolPath}
-            ${nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "test --test_env=LD_LIBRARY_PATH=${nixpkgs.lib.makeLibraryPath (runtimeLibrariesFor pkgs)}"}
+            ${nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "test --run_under=${nativeTestRunner}"}
             ${nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "test --test_env=PIPEWIRE_LATENCY"}
           '';
         in pkgs.writeShellScriptBin "bazel" ''

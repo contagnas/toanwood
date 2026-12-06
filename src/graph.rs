@@ -1,6 +1,6 @@
 use crate::{
     BLOCK, Result,
-    effects::{Buffer, Effect, db, time::DelayLine},
+    effects::{Buffer, Effect, db, neural::NAM_RIG_BUDGET, time::DelayLine},
     preset::{IrKind, Library, SignalGraph},
 };
 use std::collections::HashMap;
@@ -47,17 +47,6 @@ impl Graph {
         let input = *ids.get("__input__").ok_or("graph is missing __input__")?;
         let output = *ids.get("__output__").ok_or("graph is missing __output__")?;
         let reverb = ids.get(IrKind::Reverb.node_id()).copied();
-        let mut nam_budget = 0;
-        for node in graph
-            .nodes
-            .iter()
-            .filter(|node| node.enabled && node.kind == "nam")
-        {
-            nam_budget += crate::effects::neural::runtime_budget(node, library)?;
-            if nam_budget > 8 * 1024 * 1024 {
-                return Err("Rig exceeds the NAM memory budget".into());
-            }
-        }
         let mut routes = Vec::new();
         for (i, node) in graph.nodes.iter().enumerate() {
             let mut incoming = Vec::new();
@@ -131,6 +120,7 @@ impl Graph {
         // after any stage that can make the channels differ.
         let mut mono_outputs = vec![false; routes.len()];
         let mut stages: Vec<Option<Stage>> = (0..routes.len()).map(|_| None).collect();
+        let mut nam_budget = NAM_RIG_BUDGET;
         for &index in &order {
             let incoming = std::mem::take(&mut routes[index]);
             let mono = mono_input
@@ -138,7 +128,7 @@ impl Graph {
                     mono_outputs[edge.source] && edge.gain[0].to_bits() == edge.gain[1].to_bits()
                 });
             let node = &graph.nodes[index];
-            let effect = Effect::with_input(node, library, mono)
+            let effect = Effect::with_input(node, library, mono, &mut nam_budget)
                 .map_err(|e| format!("{}: {e}", node.label))?;
             mono_outputs[index] = mono && effect.preserves_mono();
             stages[index] = Some(Stage {

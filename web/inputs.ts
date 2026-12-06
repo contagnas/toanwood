@@ -44,7 +44,7 @@ interface MeterScan {
   context: AudioContext;
   probes: Map<string, OpenInput>;
   failed: Set<string>;
-  pending: Set<string>;
+  pending: Map<string, symbol>;
   ready: boolean;
 }
 
@@ -111,28 +111,34 @@ export function createInputMeters({ refreshDevices, publish, selected }: MeterOp
 
   async function probe(current: MeterScan, id: string, failedIsFatal = false) {
     if (scan !== current || current.pending.has(id) || inputFor(id)) return;
-    current.pending.add(id);
+    const request = Symbol();
+    current.pending.set(id, request);
+    const isCurrent = () => scan === current && current.pending.get(id) === request;
     try {
       const input = await openInput(current.context, id);
-      if (scan !== current || active && key(active.id) === id) {
+      if (!isCurrent() || active && key(active.id) === id) {
         releaseInput(input);
         return;
       }
       current.probes.set(id, input);
       channelCounts.set(id, input.count);
       input.track.addEventListener("ended", () => {
-        if (scan !== current) return;
+        if (scan !== current || current.probes.get(id) !== input) return;
         current.probes.delete(id);
         current.failed.add(id);
         releaseInput(input);
         draw();
       });
     } catch (error) {
-      if (failedIsFatal) throw error;
-      current.failed.add(id);
+      if (isCurrent()) {
+        if (failedIsFatal) throw error;
+        current.failed.add(id);
+      }
     } finally {
-      current.pending.delete(id);
-      if (scan === current) draw();
+      if (isCurrent()) {
+        current.pending.delete(id);
+        draw();
+      }
     }
   }
 
@@ -140,6 +146,12 @@ export function createInputMeters({ refreshDevices, publish, selected }: MeterOp
     if (!scan?.ready) return;
     const current = scan;
     const wanted = new Set([key(""), ...devices.map(device => device.id)]);
+    for (const id of current.failed) {
+      if (!wanted.has(id)) current.failed.delete(id);
+    }
+    for (const id of current.pending.keys()) {
+      if (!wanted.has(id)) current.pending.delete(id);
+    }
     for (const [id, input] of current.probes) {
       if (!wanted.has(id) || active && key(active.id) === id) {
         current.probes.delete(id);
@@ -187,7 +199,7 @@ export function createInputMeters({ refreshDevices, publish, selected }: MeterOp
     let current: MeterScan | undefined;
     try {
       const context = new AudioContext({ sinkId: { type: "none" } });
-      current = { context, probes: new Map(), failed: new Set(), pending: new Set(), ready: false };
+      current = { context, probes: new Map(), failed: new Set(), pending: new Map(), ready: false };
       scan = current;
       resume();
       if (!active && !devices.length) await probe(current, "", true);

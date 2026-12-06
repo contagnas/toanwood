@@ -32,10 +32,16 @@ pub enum Effect {
 }
 impl Effect {
     pub fn new(n: &Node, library: &Library) -> Result<Self> {
-        Self::with_input(n, library, false)
+        let mut budget = neural::NAM_RIG_BUDGET;
+        Self::with_input(n, library, false, &mut budget)
     }
 
-    pub(crate) fn with_input(n: &Node, library: &Library, mono: bool) -> Result<Self> {
+    pub(crate) fn with_input(
+        n: &Node,
+        library: &Library,
+        mono: bool,
+        nam_budget: &mut usize,
+    ) -> Result<Self> {
         if !n.enabled {
             return Ok(Self::Gain(1.0));
         }
@@ -43,7 +49,9 @@ impl Effect {
         Ok(match kind {
             "input" | "output" | "gain" => Self::Gain(db(n.p("gainDb", n.p("gain", 0.0)))),
             "splitter" | "mixer" => Self::Gain(1.0),
-            "nam" => Self::Neural(Box::new(neural::Neural::with_input(n, library, mono)?)),
+            "nam" => Self::Neural(Box::new(neural::Neural::with_input(
+                n, library, mono, nam_budget,
+            )?)),
             "cab_ir" | "reverb_ir" => {
                 Self::Convolution(Box::new(IrEffect::new(n, library, kind == "cab_ir")?))
             }

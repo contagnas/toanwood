@@ -1,0 +1,193 @@
+--- a/src/wavenet/conv.rs
++++ b/src/wavenet/conv.rs
+@@ -34,9 +34,14 @@
+     in_per_group: usize,
+     /// `[out_ch][in_ch][kernel]`, row-major.
+     weights: Vec<f32>,
+     bias: Option<Vec<f32>>,
+-    /// Ring of the most recent `ring_len` input columns, `in_ch` values each.
++    history: Option<History>,
++}
++
++#[derive(Debug, Clone)]
++struct History {
++    /// One `ring_len`-sample history row per input channel.
+     ring: Vec<f32>,
+     ring_len: usize,
+     /// Index of the column written most recently.
+     pos: usize,
+@@ -83,10 +88,19 @@
+         );
+         if let Some(b) = &bias {
+             assert_eq!(b.len(), out_ch, "conv bias count");
+         }
+-        let ring_len = (kernel - 1) * dilation + 1;
+-        let staged_stride = (ring_len - 1) + MAX_BLOCK;
++        let history = (kernel > 1).then(|| {
++            let ring_len = (kernel - 1) * dilation + 1;
++            let staged_stride = (ring_len - 1) + MAX_BLOCK;
++            History {
++                ring: vec![0.0; in_ch * ring_len],
++                ring_len,
++                pos: ring_len - 1,
++                staged: vec![0.0; in_ch * staged_stride],
++                staged_stride,
++            }
++        });
+         Self {
+             in_ch,
+             out_ch,
+             kernel,
+@@ -94,13 +108,9 @@
+             out_per_group: out_ch / groups,
+             in_per_group: in_ch / groups,
+             weights,
+             bias,
+-            ring: vec![0.0; in_ch * ring_len],
+-            ring_len,
+-            pos: ring_len - 1,
+-            staged: vec![0.0; in_ch * staged_stride],
+-            staged_stride,
++            history,
+         }
+     }
+
+     // Geometry accessors consumed by the post-stack head (`head.rs`).
+@@ -123,11 +133,14 @@
+         debug_assert_eq!(input.len(), self.in_ch);
+         debug_assert_eq!(out.len(), self.out_ch);
+
+         // Advance and store the newest column.
+-        self.pos = (self.pos + 1) % self.ring_len;
+-        let base = self.pos * self.in_ch;
+-        self.ring[base..base + self.in_ch].copy_from_slice(input);
++        if let Some(history) = &mut self.history {
++            history.pos = (history.pos + 1) % history.ring_len;
++            for (row, &sample) in history.ring.chunks_exact_mut(history.ring_len).zip(input) {
++                row[history.pos] = sample;
++            }
++        }
+
+         let opg = self.out_per_group;
+         let ipg = self.in_per_group;
+         for o in 0..self.out_ch {
+@@ -138,14 +151,18 @@
+             let in_base = g * ipg;
+             let wo = o * ipg * self.kernel;
+             for k in 0..self.kernel {
+                 let back = (self.kernel - 1 - k) * self.dilation;
+-                let col = (self.pos + self.ring_len - back) % self.ring_len;
+-                let rbase = col * self.in_ch;
+-                for jl in 0..ipg {
+-                    // jl is the local (in-group) input index; jl*kernel+k walks taps.
+-                    acc +=
+-                        self.weights[wo + jl * self.kernel + k] * self.ring[rbase + in_base + jl];
++                if let Some(history) = &self.history {
++                    let col = (history.pos + history.ring_len - back) % history.ring_len;
++                    for jl in 0..ipg {
++                        acc += self.weights[wo + jl * self.kernel + k]
++                            * history.ring[(in_base + jl) * history.ring_len + col];
++                    }
++                } else {
++                    for jl in 0..ipg {
++                        acc += self.weights[wo + jl] * input[in_base + jl];
++                    }
+                 }
+             }
+             out[o] = acc;
+         }
+@@ -165,22 +182,30 @@
+         if n == 0 {
+             return;
+         }
+
+-        let hist_len = self.ring_len - 1;
+-        let s = self.staged_stride;
+-
+-        // Stage the history tail (chronological: oldest at time 0, newest at
+-        // hist_len-1) followed by this block, one contiguous row per input channel.
+-        for j in 0..self.in_ch {
+-            let row = j * s;
+-            for h in 0..hist_len {
+-                let col = (self.pos + self.ring_len - (hist_len - 1) + h) % self.ring_len;
+-                self.staged[row + h] = self.ring[col * self.in_ch + j];
++        let (source, hist_len, s) = match &mut self.history {
++            Some(history) => {
++                let hist_len = history.ring_len - 1;
++                let s = history.staged_stride;
++                // Omit the oldest column, which is outside the receptive field.
++                let start = (history.pos + 2) % history.ring_len;
++                let first = hist_len.min(history.ring_len - start);
++                for ((staged, ring), input) in history
++                    .staged
++                    .chunks_exact_mut(s)
++                    .zip(history.ring.chunks_exact(history.ring_len))
++                    .zip(block_in.chunks_exact(n))
++                {
++                    staged[..first].copy_from_slice(&ring[start..start + first]);
++                    staged[first..hist_len].copy_from_slice(&ring[..hist_len - first]);
++                    staged[hist_len..hist_len + n].copy_from_slice(input);
++                }
++                (&history.staged[..], hist_len, s)
+             }
+-            let src = &block_in[j * n..j * n + n];
+-            self.staged[row + hist_len..row + hist_len + n].copy_from_slice(src);
+-        }
++            // A pointwise transform consumes the existing planar input directly.
++            None => (block_in, 0, n),
++        };
+
+         // Compute. Weight-stationary: for each (out channel, tap, in channel) the
+         // inner loop streams contiguously over time in both `staged` and `block_out`.
+         for o in 0..self.out_ch {
+@@ -199,31 +224,40 @@
+                 for jl in 0..ipg {
+                     let w = self.weights[wo + jl * self.kernel + k];
+                     // staged time for output t is `hist_len + t`; tap k reads `- back`.
+                     let base = (in_base + jl) * s + hist_len - back;
+-                    let src = &self.staged[base..base + n];
++                    let src = &source[base..base + n];
+                     for t in 0..n {
+                         out[t] += w * src[t];
+                     }
+                 }
+             }
+         }
+
+-        // Advance the ring by pushing every block column (state update only, so a
+-        // later `process_sample`/`process_block` continues seamlessly).
+-        for t in 0..n {
+-            self.pos = (self.pos + 1) % self.ring_len;
+-            let base = self.pos * self.in_ch;
+-            for j in 0..self.in_ch {
+-                self.ring[base + j] = block_in[j * n + t];
++        // Retain only the columns that can survive in the ring after this block.
++        if let Some(history) = &mut self.history {
++            let saved = n.min(history.ring_len);
++            let start = (history.pos + 1 + n - saved) % history.ring_len;
++            let first = saved.min(history.ring_len - start);
++            for (ring, input) in history
++                .ring
++                .chunks_exact_mut(history.ring_len)
++                .zip(block_in.chunks_exact(n))
++            {
++                let tail = &input[n - saved..];
++                ring[start..start + first].copy_from_slice(&tail[..first]);
++                ring[..saved - first].copy_from_slice(&tail[first..]);
+             }
++            history.pos = (history.pos + n) % history.ring_len;
+         }
+     }
+
+     /// Clear the history to silence.
+     pub(super) fn reset(&mut self) {
+-        self.ring.iter_mut().for_each(|x| *x = 0.0);
+-        self.pos = self.ring_len - 1;
++        if let Some(history) = &mut self.history {
++            history.ring.fill(0.0);
++            history.pos = history.ring_len - 1;
++        }
+     }
+ }
+
+ #[cfg(test)]

@@ -3,6 +3,7 @@ use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 use std::sync::Arc;
 
 const FFT: usize = BLOCK * 2;
+const BINS: usize = BLOCK + 1;
 const ZERO: Complex32 = Complex32 { re: 0.0, im: 0.0 };
 
 /// Uniform partitioned overlap-add. All spectra and scratch memory are prepared
@@ -10,8 +11,8 @@ const ZERO: Complex32 = Complex32 { re: 0.0, im: 0.0 };
 pub struct Convolver {
     forward: Arc<dyn Fft<f32>>,
     inverse: Arc<dyn Fft<f32>>,
-    impulse: Vec<Vec<Complex32>>,
-    history: Vec<Vec<Complex32>>,
+    impulse: Vec<[Complex32; BINS]>,
+    history: Vec<[Complex32; BINS]>,
     work: Vec<Complex32>,
     sum: Vec<Complex32>,
     scratch: Vec<Complex32>,
@@ -24,12 +25,17 @@ impl Convolver {
         let forward = planner.plan_fft_forward(FFT);
         let inverse = planner.plan_fft_inverse(FFT);
         let parts = impulse.len().div_ceil(BLOCK).max(1);
-        let mut spectra = vec![vec![ZERO; FFT]; parts];
+        // Real inputs have conjugate-symmetric spectra. Keep only DC through
+        // Nyquist in the impulse and history and reconstruct before inversion.
+        let mut spectra = vec![[ZERO; BINS]; parts];
+        let mut partition = [ZERO; FFT];
         for (p, spectrum) in spectra.iter_mut().enumerate() {
-            for (i, bin) in spectrum.iter_mut().take(BLOCK).enumerate() {
+            partition.fill(ZERO);
+            for (i, bin) in partition.iter_mut().take(BLOCK).enumerate() {
                 bin.re = impulse.get(p * BLOCK + i).copied().unwrap_or(0.0);
             }
-            forward.process(spectrum);
+            forward.process(&mut partition);
+            spectrum.copy_from_slice(&partition[..BINS]);
         }
         let scratch_len = forward
             .get_inplace_scratch_len()
@@ -38,7 +44,7 @@ impl Convolver {
             forward,
             inverse,
             impulse: spectra,
-            history: vec![vec![ZERO; FFT]; parts],
+            history: vec![[ZERO; BINS]; parts],
             work: vec![ZERO; FFT],
             sum: vec![ZERO; FFT],
             scratch: vec![ZERO; scratch_len],
@@ -53,14 +59,25 @@ impl Convolver {
         }
         self.forward
             .process_with_scratch(&mut self.work, &mut self.scratch);
-        self.history[self.position].copy_from_slice(&self.work);
-        self.sum.fill(ZERO);
-        for (p, ir) in self.impulse.iter().enumerate() {
-            let history =
-                &self.history[(self.position + self.history.len() - p) % self.history.len()];
-            for ((sum, x), h) in self.sum.iter_mut().zip(history).zip(ir) {
+        self.history[self.position].copy_from_slice(&self.work[..BINS]);
+        let sum = &mut self.sum[..BINS];
+        sum.fill(ZERO);
+        let (recent, older) = self.history.split_at(self.position + 1);
+        // Visit the newest partition first and wrap once around the history.
+        for (history, ir) in recent
+            .iter()
+            .rev()
+            .chain(older.iter().rev())
+            .zip(&self.impulse)
+        {
+            for ((sum, x), h) in sum.iter_mut().zip(history).zip(ir) {
                 *sum += x * h;
             }
+        }
+        self.sum[0].im = 0.0;
+        self.sum[BLOCK].im = 0.0;
+        for bin in 1..BLOCK {
+            self.sum[FFT - bin] = self.sum[bin].conj();
         }
         self.inverse
             .process_with_scratch(&mut self.sum, &mut self.scratch);

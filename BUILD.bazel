@@ -10,12 +10,11 @@ config_setting(name = "linux_musl", constraint_values = ["@platforms//os:linux",
 platform(name = "browser_platform", constraint_values = ["@platforms//cpu:wasm32", "@platforms//os:none"])
 
 exports_files(
-    ["LICENSE", "THIRD_PARTY_NOTICES.md", "assets/tone3000-logo.png"],
+    ["LICENSE", "THIRD_PARTY_NOTICES.md", "assets/tone3000-logo.png", "tests/data/native-state.json"],
     visibility = ["//web:__pkg__"],
 )
 
 APPLE_ENV = select({":macos": ["@apple_sdk//:rust.env"], "//conditions:default": []})
-APPLE_FLAGS = select({":macos": ["-C", "strip=debuginfo"], "//conditions:default": []})
 APPLE_LINK = select({":macos": ["@apple_sdk//:link"], "//conditions:default": []})
 WINDOWS_LINK = select({":windows": ["@rust_mingw//:runtime"], "//conditions:default": []})
 WINDOWS_TOOLS = select({":windows": ["//bazel/tools:zig_dlltool", "//bazel/tools:zig_executable"], "//conditions:default": []})
@@ -34,12 +33,11 @@ library(
         "@crates//:rustfft",
         "@crates//:hound",
         "@crates//:zip",
-    ] + APPLE_LINK + select({
+    ] + APPLE_LINK + select({":linux": ["@crates//:libc"], "//conditions:default": []}) + select({
         ":wasm": [],
         ":linux_musl": ["@crates//:cpal_pulse", "@crates//:ringbuf"],
         "//conditions:default": ["@crates//:cpal", "@crates//:ringbuf"],
     }),
-    rustc_flags = ["-C", "opt-level=3"],
 )
 
 rust_shared_library(
@@ -62,7 +60,7 @@ APP_SRCS = [
     "src/tone3000.rs",
     "src/workspace.rs",
 ]
-APP_DATA = ["//web:shared_dist", "src/server/pair.html", "tests/data/test-model.nam"] + WINDOWS_TOOLS
+APP_DATA = ["//web:shared_dist", "src/server/pair.html", "tests/data/test-model.nam", "tests/data/native-state.json"] + WINDOWS_TOOLS
 APP_ENV = {"TOANWOOD_WEB_ROOT": "$(execpath //web:shared_dist)"}
 APP_DEPS = [
     ":engine",
@@ -86,7 +84,7 @@ binary(
     compile_data = APP_DATA,
     rustc_env = APP_ENV,
     rustc_env_files = APPLE_ENV,
-    rustc_flags = APPLE_FLAGS + WINDOWS_FLAGS,
+    rustc_flags = WINDOWS_FLAGS,
     deps = APP_DEPS,
     visibility = ["//visibility:public"],
 )

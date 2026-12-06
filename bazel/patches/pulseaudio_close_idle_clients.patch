@@ -1,0 +1,62 @@
+--- a/src/client/reactor.rs
++++ b/src/client/reactor.rs
+@@ -46,9 +46,16 @@
+ struct SharedState {
+     protocol_version: u16,
+     next_seq: AtomicU32,
++    waker: Arc<Waker>,
+     _thread_handle: JoinHandle<super::Result<()>>,
+ }
+
++impl Drop for SharedState {
++    fn drop(&mut self) {
++        let _ = self.waker.0.wake();
++    }
++}
++
+ // We need to wrap this to implement futures::task::ArcWake.
+ struct Waker(mio::Waker);
+
+@@ -61,9 +68,10 @@
+ #[derive(Clone)]
+ pub(super) struct ReactorHandle {
+     state: Weak<Mutex<ReactorState>>,
+-    shared: Arc<SharedState>,
++    // Drop each sender before releasing the shared state so its final wake
++    // observes a disconnected channel.
+     outgoing: Sender<(u32, protocol::Command)>,
+-    waker: Arc<Waker>,
++    shared: Arc<SharedState>,
+ }
+
+ impl ReactorHandle {
+@@ -233,7 +241,7 @@
+         self.outgoing
+             .send((seq, cmd))
+             .map_err(|_| ClientError::Disconnected)?;
+-        self.waker.0.wake()?;
++        self.shared.waker.0.wake()?;
+
+         Ok(())
+     }
+@@ -314,8 +322,8 @@
+         Ok(ReactorHandle {
+             state: Arc::downgrade(&state),
+             outgoing: cmd_tx,
+-            waker,
+             shared: Arc::new(SharedState {
++                waker,
+                 protocol_version,
+                 next_seq: AtomicU32::new(1024),
+                 _thread_handle: reactor_thread,
+@@ -332,6 +340,9 @@
+
+             // Handle any requested writes.
+             self.write_streams()?;
+-            self.write_commands()?;
++            match self.write_commands() {
++                Err(ClientError::Disconnected) => return Ok(()),
++                result => result?,
++            }
+         }
+     }

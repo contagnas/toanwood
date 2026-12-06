@@ -1,6 +1,6 @@
 export interface Store<State> {
   get(): State;
-  set(patch: Partial<State>): void;
+  set(patch: Partial<Omit<State, "kind">> & { kind?: never }): void;
   subscribe(listener: () => void): () => void;
 }
 

@@ -1,6 +1,7 @@
 load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_test")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
+load("@bazel_lib//lib:copy_file.bzl", "copy_file")
 load("@npm//:defs.bzl", "npm_link_all_packages")
 load("@npm//web:eslint/package_json.bzl", eslint = "bin")
 load(":bundle.bzl", "ts_bundle")
@@ -73,13 +74,6 @@ ts_bundle(
 )
 
 ts_bundle(
-    name = "dsp-worker",
-    srcs = ["worklet-types.ts"],
-    entry_point = "dsp-worker.ts",
-    checks = CHECKS,
-)
-
-ts_bundle(
     name = "pair",
     entry_point = "pair.ts",
     checks = CHECKS,
@@ -130,7 +124,6 @@ copy_to_directory(
         "style.css",
         "tone3000-callback.html",
         ":app",
-        ":dsp-worker",
         ":oauth-complete",
         ":pair",
         ":tone3000-callback",
@@ -159,8 +152,15 @@ ts_bundle(
     platform = "node",
 )
 
+copy_file(
+    name = "native_state_fixture",
+    src = "//:tests/data/native-state.json",
+    out = "native-state.json",
+)
+
 js_test(
     name = "engine_test",
     entry_point = ":engine_test_bundle",
+    data = [":native_state_fixture", ":wasm"],
     size = "small",
 )

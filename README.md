@@ -2,8 +2,8 @@
 
 ToanWood is a guitar and bass effects processor for Neural Amp Modeler (NAM)
 captures and WAV impulse responses. Play at [toanwood.com](https://toanwood.com/)
-using your audio interface. In browser mode, a WebAssembly worker processes
-audio on your device and an AudioWorklet handles input and playback. Allow
+using your audio interface. In browser mode, an AudioWorklet runs the
+WebAssembly audio engine on your device. Allow
 microphone access and use the meters in **Audio setup** to find your guitar channel.
 
 ## ToanWood Local

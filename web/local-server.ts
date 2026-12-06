@@ -1,10 +1,10 @@
 import { z } from "zod/mini";
 import {
-  analysisSchema, ampKindSchema, apiErrorSchema, catalogPage, configSchema, defaultConfig, errorMessage,
-  levelsSchema, metersSchema, modelSchema, pairingMessageSchema, parseStored, queryParams, rigNameSchema,
+  activeRigSchema, analysisSchema, ampKindSchema, apiErrorSchema, catalogPage, configSchema, defaultConfig, errorMessage,
+  levelsSchema, metersSchema, modelSchema, namSizeSchema, pairingMessageSchema, parseStored, queryParams, rigNameSchema,
   tokenSchema, toneSchema, userSchema,
-  type CatalogSelection, type CatalogService, type Control, type Engine, type EngineState, type Query,
-  type Levels, type Slot, type Target,
+  type CatalogSelection, type CatalogService, type LevelChanges, type NativeControl, type NativeEngine, type NativeEngineState, type NativeTelemetry, type Query,
+  type SharedControl, type Slot, type Target,
 } from "./types.ts";
 import { createStore } from "./store.ts";
 
@@ -35,7 +35,8 @@ function rememberToken(origin: string, token: string) {
 
 interface RequestOptions {
   token?: string;
-  data?: Control | CatalogSelection | (Target & { slot: Slot; tone: number; model: number }) | Record<string, never>;
+  data?: SharedControl | NativeControl | { action: "play" } | CatalogSelection
+    | (Target & { slot: Slot; tone: number; model: number; expected_model?: number | undefined }) | Record<string, never>;
   file?: File;
   method?: "GET" | "POST";
   signal?: AbortSignal;
@@ -158,6 +159,7 @@ const deviceSchema = z.object({
 });
 const nativeSourceSchema = z.object({
   tone_id: z.number(), title: z.string(), creator: z.string(), tone_url: z.nullish(z.string()),
+  model: z.nullish(z.object({ id: z.number(), name: z.string() })),
 });
 const scanSchema = z.object({
   running: z.boolean(), status: z.nullable(z.string()),
@@ -166,13 +168,15 @@ const scanSchema = z.object({
     levels: z.array(z.object({ peak: z.number() })),
   })),
 });
-const nativeStateSchema = z.extend(levelsSchema, {
+export const nativeStateSchema = z.extend(levelsSchema, {
   config: configSchema, backend: z.nullable(z.string()), requested: z.boolean(), busy: z.boolean(), playing: z.boolean(),
   error: z.nullable(z.string()), storage_error: z.nullable(z.string()), preset: z.number(), scene: z.number(),
-  rigs: z.array(rigNameSchema), captures: z.array(z.nullable(z.object({ name: z.string(), source: z.nullable(nativeSourceSchema) }))),
+  rigs: z.array(rigNameSchema), captures: z.array(z.nullable(z.object({
+    name: z.string(), source: z.nullable(nativeSourceSchema), size: z.nullish(namSizeSchema),
+  }))),
   standard_chain: z.boolean(), amp_kind: z.nullable(ampKindSchema), stock_amp: z.nullable(z.string()),
   stock_room: z.boolean(), reverb_mix: z.nullable(z.number()), meters: z.nullable(metersSchema), active_config: z.nullable(configSchema),
-  analysis: analysisSchema, scan: scanSchema,
+  analysis: analysisSchema, scan: scanSchema, active_rig: z.nullable(activeRigSchema), rig_revision: z.optional(z.number()),
 });
 type NativeState = z.infer<typeof nativeStateSchema>;
 type Device = z.infer<typeof deviceSchema>;
@@ -180,15 +184,21 @@ const nativeSessionSchema = z.object({
   user: z.nullish(userSchema), busy: z.optional(z.boolean()), error: z.nullish(z.string()), tone_id: z.nullish(z.number()),
 });
 function normalizeSource(source: z.infer<typeof nativeSourceSchema> | null) {
-  return source && { title: source.title, creator: source.creator, toneId: source.tone_id, url: source.tone_url };
+  return source && {
+    title: source.title, creator: source.creator, toneId: source.tone_id, url: source.tone_url,
+    modelId: source.model?.id, model: source.model?.name,
+  };
 }
 
-export function createNativeEngine({ origin, token }: PairedConnection, disconnected: (error: unknown) => void): Engine {
-  const store = createStore<EngineState>({
-    kind: "native", busy: true, config: defaultConfig, status: "Connecting to local audio…", inputs: [], outputs: [],
+export function createNativeEngine({ origin, token }: PairedConnection, disconnected: (error: unknown) => void): NativeEngine {
+  const store = createStore<NativeEngineState>({
+    kind: "native", busy: true, config: defaultConfig, status: "Connecting to local audio…", outputs: [],
     rigs: [], captures: [], preset: 0, scene: 0, playing: false, standard_chain: true, outputSupported: false,
-    input_db: 0, output_db: -12, muted: false,
+    levels: null, backends: [], scan: { running: false, status: null },
+    active_rig: null, active_config: null, rig_revision: undefined,
   });
+  const telemetry = createStore<NativeTelemetry>({ kind: "native", inputs: [], meters: null, analysis: null });
+  let applied = "";
   const abort = new AbortController();
   let finished = false;
   let devices: Device[] = [];
@@ -200,7 +210,7 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
   let pending = 0;
   let failures = 0;
   let actions = Promise.resolve();
-  type LevelsRequest = { value: Levels; waiters: { resolve(): void; reject(error: unknown): void }[] };
+  type LevelsRequest = { value: LevelChanges; waiters: { resolve(): void; reject(error: unknown): void }[] };
   let nextLevels: LevelsRequest | undefined;
   let sendingLevels = false;
   const send = <T>(schema: z.ZodMiniType<T>, path: string, options?: RequestOptions) => request(schema, origin, path, { token, signal: abort.signal, ...options });
@@ -225,14 +235,21 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
       return { id: device.id, label: device.name, count: device.id === current.input ? current.input_channels : report?.channels || device.input_channels?.[0] || 2,
         levels, unavailable: Boolean(report?.error), counts: device.input_channels };
     });
-    const { input_db, output_db, muted, ...snapshot } = state;
-    store.set({
-      ...snapshot, ...(includeLevels && { input_db, output_db, muted }), inputs,
+    const { input_db, output_db, muted, analysis, meters, scan: { running, status }, ...snapshot } = state;
+    telemetry.set({ inputs, analysis, meters });
+    const next = {
+      ...snapshot, scan: { running, status }, rig_revision: state.rig_revision,
+      ...(includeLevels && { levels: { input_db, output_db, muted } }),
       outputs: devices.filter(device => device.direction !== "Input"),
       outputSupported: true,
       captures: state.captures.map(capture => capture && { ...capture, source: normalizeSource(capture.source) }),
       status: state.playing ? "" : state.busy ? "Opening native audio…" : "Local audio is idle.",
-    });
+    };
+    const encoded = JSON.stringify(next);
+    if (applied !== encoded) {
+      applied = encoded;
+      store.set(next);
+    }
   }
 
   async function refreshDevices(name: string) {
@@ -297,7 +314,7 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
           const { input_db, output_db, muted } = await send(nativeStateSchema, "/control", {
             data: { action: "levels", ...value },
           });
-          if (!finished) store.set({ input_db, output_db, muted });
+          if (!finished) store.set({ levels: { input_db, output_db, muted } });
           for (const waiter of waiters) waiter.resolve();
         } catch (error) {
           for (const waiter of waiters) waiter.reject(error);
@@ -311,12 +328,13 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
     }
   }
 
-  function setLevels(value: Levels) {
+  function setLevels(value: LevelChanges) {
+    if (!store.get().levels) return Promise.reject(new Error("Local audio is still connecting."));
     revision++;
     pending++;
     return new Promise<void>((resolve, reject) => {
       nextLevels ??= { value, waiters: [] };
-      nextLevels.value = value;
+      nextLevels.value = { ...nextLevels.value, ...value };
       nextLevels.waiters.push({ resolve, reject });
       if (!sendingLevels) void sendLevels();
     });
@@ -335,7 +353,7 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
           await sleep(400, signal);
           const state = await send(nativeSessionSchema, "/catalog/session");
           if (state.error) throw new Error(state.error);
-          if (!state.busy) return state.tone_id;
+          if (!state.busy) return state.tone_id ?? null;
         } while (!signal.aborted);
         signal.throwIfAborted();
         return null;
@@ -354,7 +372,8 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
   };
 
   return {
-    store, catalog,
+    kind: "native",
+    store, catalog, telemetry,
     async start() {
       const current = await send(nativeStateSchema, "/state");
       apply(current);
@@ -366,13 +385,16 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
       abort.abort();
     },
     control(data) { return data.action === "levels" ? setLevels(data) : change("/control", { data }); },
+    nativeControl(data) { return change("/control", { data }); },
     importFile(slot, file) {
       const { preset, scene } = store.get();
       return change(`/capture${params({ preset, scene, slot, name: file.name })}`, { file, timeout: 30000 });
     },
-    applyTone(slot, tone, model, target, signal) {
+    applyTone(slot, tone, model, target, signal, expectedModel) {
       const { preset, scene } = target;
-      return change("/catalog/apply", { data: { preset, scene, slot, tone: tone.id, model: model.id }, timeout: 45000 }, signal);
+      return change("/catalog/apply", {
+        data: { preset, scene, slot, tone: tone.id, model: model.id, expected_model: expectedModel }, timeout: 45000,
+      }, signal);
     },
   };
 }

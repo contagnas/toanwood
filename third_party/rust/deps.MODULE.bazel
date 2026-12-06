@@ -7,6 +7,7 @@ crate.spec(package = "nam-rs", version = "=0.4.0")
 crate.spec(package = "rustfft", version = "=6.4.1")
 crate.spec(package = "hound", version = "=3.5.1")
 crate.spec(package = "cpal", version = "=0.18.2", features = ["jack", "pulseaudio"])
+crate.spec(package = "libc", version = "=0.2.191")
 crate.spec(package = "alsa-sys", version = "=0.4.0")
 crate.spec(package = "dasp_sample", version = "=0.11.0")
 crate.spec(package = "futures", version = "=0.3.32")
@@ -41,6 +42,16 @@ filegroup(name = "bindings", srcs = ["src/generated.rs"], visibility = ["//visib
 """,
 )
 crate.annotation(crate = "jack-sys", patches = ["//bazel/patches:jack_sys_no_pkg_config.patch"], patch_args = ["-p1"])
+crate.annotation(
+    crate = "nam-rs",
+    patches = ["//bazel/patches:nam_convolution.patch"],
+    patch_args = ["-p1"],
+)
+crate.annotation(
+    crate = "pulseaudio",
+    patches = ["//bazel/patches:pulseaudio_close_idle_clients.patch"],
+    patch_args = ["-p1"],
+)
 # The portable Linux executable connects directly to the PulseAudio protocol.
 # Other builds retain CPAL's regular platform audio backends.
 crate.annotation(

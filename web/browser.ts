@@ -6,15 +6,13 @@ import { browserCatalog } from "./tone3000.ts";
 
 import {
   configSchema, defaultConfig, errorMessage, workletStatusSchema,
-  type AudioConfig, type BrowserCapture, type BrowserDiagnostics, type BrowserRig, type Engine, type EngineState, type Slot,
+  type AudioConfig, type BrowserCapture, type BrowserDiagnostics, type BrowserEngine, type BrowserEngineState, type BrowserRig, type BrowserTelemetry, type Slot,
 } from "./types.ts";
-import { BLOCK, BUFFERED_BLOCKS, type WorkletOptions } from "./worklet-types.ts";
+import { BLOCK, type WorkletOptions } from "./worklet-types.ts";
 
 interface Voice {
   node: AudioWorkletNode;
   gain: GainNode;
-  worker: Worker;
-  underruns: number;
 }
 
 interface AudioResources {
@@ -52,42 +50,27 @@ function getModule() {
   return compiledModule;
 }
 
-function waitForGraph(node: AudioWorkletNode) {
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("The browser audio engine timed out while loading the rig.")), 15000);
-    node.onprocessorerror = () => {
-      clearTimeout(timer);
-      reject(new Error("The browser audio engine stopped while loading the rig."));
-    };
-    node.port.onmessage = ({ data }: MessageEvent<unknown>) => {
-      clearTimeout(timer);
-      const status = workletStatusSchema.safeParse(data);
-      if (!status.success) reject(new Error("The browser sent an invalid audio graph status."));
-      else if ("error" in status.data) reject(new Error(status.data.error));
-      else if ("ready" in status.data) resolve();
-    };
-  });
-}
-
-function prepareWorker(worker: Worker, options: WorkletOptions, port: MessagePort, signal?: AbortSignal) {
+function waitForGraph(node: AudioWorkletNode, signal?: AbortSignal) {
   signal?.throwIfAborted();
   return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => finish(new Error("The browser timed out while preparing this rig.")), 15000);
+    const timer = setTimeout(() => finish(new Error("The browser audio engine timed out while loading the rig.")), 15000);
     const cancel = () => finish(new Error("The rig change was canceled."));
     function finish(error?: Error) {
       clearTimeout(timer);
       signal?.removeEventListener("abort", cancel);
+      node.onprocessorerror = null;
+      node.port.onmessage = null;
       if (error) reject(error);
       else resolve();
     }
     signal?.addEventListener("abort", cancel, { once: true });
-    worker.onerror = event => finish(new Error(event.message));
-    worker.onmessage = ({ data }: MessageEvent<unknown>) => {
+    node.onprocessorerror = () => finish(new Error("The browser audio engine stopped while loading the rig."));
+    node.port.onmessage = ({ data }: MessageEvent<unknown>) => {
       const status = workletStatusSchema.safeParse(data);
-      if (status.success && "ready" in status.data) finish();
-      else finish(new Error(status.success && "error" in status.data ? status.data.error : "Invalid audio worker status."));
+      if (!status.success) finish(new Error("The browser sent an invalid audio graph status."));
+      else if ("error" in status.data) finish(new Error(status.data.error));
+      else finish();
     };
-    worker.postMessage({ options, port }, [port]);
   });
 }
 
@@ -108,7 +91,7 @@ function disconnectVoice(audio: AudioResources & { bus?: GainNode | undefined },
   voice.node.onprocessorerror = null;
   voice.node.port.onmessage = null;
   voice.node.port.postMessage("dispose");
-  voice.worker.terminate();
+  voice.node.port.close();
   audio.bus?.disconnect(voice.node);
   voice.node.disconnect();
   voice.gain.disconnect();
@@ -126,7 +109,7 @@ function requestedLatency(config: AudioConfig) {
   return config.buffer_frames ? config.buffer_frames / SAMPLE_RATE : undefined;
 }
 
-function diagnostics({ context, input, config, voice }: Playback): BrowserDiagnostics {
+function diagnostics({ context, input, config }: Playback): BrowserDiagnostics {
   const capture = input.track.getSettings().latency;
   const playback = context.baseLatency;
   const paths: [string, number | undefined][] = [["capture", capture], ["Web Audio playback", playback]];
@@ -138,7 +121,6 @@ function diagnostics({ context, input, config, voice }: Playback): BrowserDiagno
   return {
     capture, playback, device: context.outputLatency, quantum: context.renderQuantumSize ?? BLOCK,
     warning: larger.length ? `Requested ${config.buffer_frames} frames. The browser reports about ${larger.join(" and ")} at 48 kHz.` : "",
-    dspFrames: BUFFERED_BLOCKS * BLOCK, underruns: voice.underruns,
   };
 }
 
@@ -148,9 +130,27 @@ const settingsSchema = z.extend(z.partial(configSchema), {
 });
 const buffers = { "128": 128, "256": 256, default: 0 };
 
+const slimmableCapture = z.object({
+  architecture: z.literal("SlimmableContainer"),
+  config: z.object({ submodels: z.array(z.unknown()).check(z.minLength(2)) }),
+});
+
+async function detectNamSize(capture: BrowserCapture | null): Promise<BrowserCapture | null> {
+  if (!capture || capture.size !== undefined) return capture;
+  try {
+    if (capture.file.size <= 32 * 1024 * 1024) {
+      const data: unknown = JSON.parse(await capture.file.text());
+      if (slimmableCapture.safeParse(data).success) return { ...capture, size: "full" };
+    }
+  } catch {
+    // The DSP worker reports malformed capture files when it loads them.
+  }
+  return { ...capture, size: null };
+}
+
 export function createBrowserEngine(
   storage: { load: typeof loadRig; save: typeof saveRig } = { load: loadRig, save: saveRig },
-): Engine {
+): BrowserEngine {
   let settings: z.infer<typeof settingsSchema> = {};
   let settingsError: string | null = null;
   let rigError: string | null = null;
@@ -169,13 +169,14 @@ export function createBrowserEngine(
     channel: settings.channel !== undefined && Number.isInteger(settings.channel) ? Math.min(31, Math.max(0, settings.channel)) : 0,
     buffer_frames: buffers[settings.buffer ?? "128"],
   };
-  const store = createStore<EngineState>({
-    kind: "browser", config, input_db: settings.trim ?? 0, output_db: settings.level ?? -12, muted: false,
+  const store = createStore<BrowserEngineState>({
+    kind: "browser", config, levels: { input_db: settings.trim ?? 0, output_db: settings.level ?? -12, muted: false },
     rigs: names.map(name => ({ name, scenes: [] })), preset: 1, scene: 0, captures: [null, null, null, null],
-    standard_chain: true, busy: true, playing: false, status: "Opening audio…", inputs: [], outputs: [],
+    standard_chain: true, busy: true, playing: false, status: "Opening audio…", outputs: [],
     storage_error: settingsError,
     outputSupported: typeof globalThis.AudioContext?.prototype.setSinkId === "function",
   });
+  const telemetry = createStore<BrowserTelemetry>({ kind: "browser", inputs: [], diagnostics: null });
   const media = navigator.mediaDevices;
   let rig: BrowserRig = { preset: 1, captures: [null, null, null, null], ampMode: 0, mix: 22 };
   let session: Playback | undefined;
@@ -187,7 +188,7 @@ export function createBrowserEngine(
   const meters = createInputMeters({
     refreshDevices,
     selected: () => store.get().config,
-    publish: inputs => store.set({ inputs }),
+    publish: inputs => telemetry.set({ inputs }),
   });
 
   function publishRig() {
@@ -200,7 +201,7 @@ export function createBrowserEngine(
   }
 
   function saveSettings() {
-    const { config: route, input_db: trim, output_db: level } = store.get();
+    const { config: route, levels: { input_db: trim, output_db: level } } = store.get();
     try {
       localStorage.setItem(storageKey, JSON.stringify({
         ...route, trim, level, buffer: route.buffer_frames ? String(route.buffer_frames) : "default",
@@ -232,7 +233,7 @@ export function createBrowserEngine(
   }
 
   function parameterValues() {
-    const { input_db, output_db, muted } = store.get();
+    const { input_db, output_db, muted } = store.get().levels;
     return { trim: input_db, level: output_db, mute: Number(muted) };
   }
 
@@ -248,27 +249,23 @@ export function createBrowserEngine(
       getModule(), Promise.all(nextRig.captures.map(capture => capture?.file.arrayBuffer() ?? null)),
     ]);
     const parameterData = parameterValues();
-    const processorOptions: WorkletOptions = { module, captures, preset: nextRig.preset, ampMode: nextRig.ampMode, mix: nextRig.mix / 100, ...parameterData };
-    const worker = new Worker(new URL("./dsp-worker.js", import.meta.url), { type: "module" });
-    const { port1, port2 } = new MessageChannel();
-    let node: AudioWorkletNode | undefined;
+    const processorOptions: WorkletOptions = {
+      module, captures, lite: nextRig.captures.map(capture => capture?.size === "lite"),
+      preset: nextRig.preset, ampMode: nextRig.ampMode, mix: nextRig.mix / 100, ...parameterData,
+    };
+    signal?.throwIfAborted();
+    const node = new AudioWorkletNode(audio.context, "toanwood", {
+      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
+      channelCount: 1, channelCountMode: "explicit", channelInterpretation: "discrete",
+      processorOptions, parameterData: { ...parameterData, reverbMix: nextRig.mix / 100 },
+    });
     try {
-      await prepareWorker(worker, processorOptions, port1, signal);
-      node = new AudioWorkletNode(audio.context, "toanwood", {
-        numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
-        channelCount: 1, channelCountMode: "explicit", channelInterpretation: "discrete",
-        parameterData: { ...parameterData, reverbMix: nextRig.mix / 100 },
-      });
-      const ready = waitForGraph(node);
-      node.port.postMessage(port2, [port2]);
-      await ready;
+      await waitForGraph(node, signal);
       setLevels(node);
-      return { node, gain: audio.context.createGain(), worker, underruns: 0 };
+      return { node, gain: audio.context.createGain() };
     } catch (error) {
-      worker.terminate();
-      port2.close();
-      node?.port.postMessage("dispose");
-      node?.port.close();
+      node.port.postMessage("dispose");
+      node.port.close();
       throw error;
     }
   }
@@ -277,11 +274,9 @@ export function createBrowserEngine(
     const { node, gain } = voice;
     const fail = (error: string) => { if (session === audio && session.voice === voice) void stop(error); };
     node.onprocessorerror = () => fail("The browser audio processor stopped.");
-    voice.worker.onerror = event => fail(event.message || "The browser DSP worker stopped.");
     node.port.onmessage = ({ data }: MessageEvent<unknown>) => {
       const status = workletStatusSchema.safeParse(data);
       if (status.success && "error" in status.data) fail(status.data.error);
-      if (status.success && "underruns" in status.data) voice.underruns = status.data.underruns;
     };
     gain.gain.value = startingGain;
     audio.bus.connect(node);
@@ -337,10 +332,11 @@ export function createBrowserEngine(
     session = audio;
     setLevels(audio.voice.node);
     fade(audio, audio.voice, 0, 1);
-    store.set({ config: audio.config, playing: true, status: "", diagnostics: diagnostics(audio) });
+    store.set({ config: audio.config, playing: true, status: "" });
+    telemetry.set({ diagnostics: diagnostics(audio) });
     meters.setPlayback(audio.config.input, audio.input);
     if (!settingsError) saveSettings();
-    audio.latencyTimer = setInterval(() => store.set({ diagnostics: diagnostics(audio) }), 1000);
+    audio.latencyTimer = setInterval(() => telemetry.set({ diagnostics: diagnostics(audio) }), 1000);
   }
 
   function unlock() {
@@ -353,7 +349,8 @@ export function createBrowserEngine(
     session = undefined;
     meters.setPlayback();
     await release(audio).catch(() => {});
-    store.set({ playing: false, diagnostics: null, error });
+    store.set({ playing: false, error });
+    telemetry.set({ diagnostics: null });
   }
 
   function startAudio() {
@@ -428,7 +425,8 @@ export function createBrowserEngine(
       audio.input.splitter.connect(audio.bus, route.channel);
     }
     audio.config = route;
-    store.set({ config: route, diagnostics: diagnostics(audio) });
+    store.set({ config: route });
+    telemetry.set({ diagnostics: diagnostics(audio) });
     saveSettings();
     meters.draw();
   }
@@ -439,8 +437,8 @@ export function createBrowserEngine(
     if (audio) {
       const voice = await prepareVoice(audio, next, signal);
       if (closed || session !== audio || signal?.aborted) {
-        voice.worker.terminate();
         voice.node.port.postMessage("dispose");
+        voice.node.port.close();
         return;
       }
       const previous = audio.voice;
@@ -466,26 +464,35 @@ export function createBrowserEngine(
     }
   }
 
-  function capture(slot: Slot, included: BrowserCapture | null, signal?: AbortSignal) {
+  function capture(slot: Slot, included: BrowserCapture | null, signal?: AbortSignal, keepSettings = false) {
     if (included && (included.file.size === 0 || included.file.size > 32 * 1024 * 1024)) {
       throw new Error("Choose a capture between 1 byte and 32 MiB.");
     }
-    const captures: BrowserRig["captures"] = [...rig.captures];
-    captures[slot] = included;
-    const gear = included?.source?.gear;
-    const ampMode = slot === 1 ? gear === "amp" ? 1 : gear === "amp-cab" || gear === "full-rig" ? 2 : 0 : rig.ampMode;
-    return edit(() => {
+    return edit(async () => {
       rigGeneration++;
-      return changeRig({ ...rig, captures, ampMode }, signal);
+      const captures: BrowserRig["captures"] = [...rig.captures];
+      const model = slot < 2 ? await detectNamSize(included) : included;
+      if (model?.size && keepSettings && captures[slot]?.size === "lite") model.size = "lite";
+      captures[slot] = model;
+      const gear = model?.source?.gear;
+      let ampMode = rig.ampMode;
+      if (slot === 1 && !keepSettings) {
+        ampMode = gear === "amp" ? 1 : gear === "amp-cab" || gear === "full-rig" ? 2 : 0;
+      }
+      await changeRig({ ...rig, captures, ampMode }, signal);
     });
   }
 
   return {
+    kind: "browser",
     store,
+    telemetry,
     catalog: browserCatalog,
     async start() {
       try {
         rig = await storage.load() ?? rig;
+        const [pedal, amp] = await Promise.all([detectNamSize(rig.captures[0]), detectNamSize(rig.captures[1])]);
+        rig = { ...rig, captures: [pedal, amp, rig.captures[2], rig.captures[3]] };
       } catch (error) {
         rigError = `Could not restore the saved rig. ${errorMessage(error)}`;
         store.set({ storage_error: rigError });
@@ -513,11 +520,13 @@ export function createBrowserEngine(
     },
     async control(action) {
       switch (action.action) {
-        case "levels":
-          store.set({ input_db: action.input_db, output_db: action.output_db, muted: action.muted });
+        case "levels": {
+          const { action: _, ...levels } = action;
+          store.set({ levels: { ...store.get().levels, ...levels } });
           if (session) for (const voice of session.voices) setLevels(voice.node);
           saveSettings();
           break;
+        }
         case "route":
           await edit(() => changeRoute(action.config));
           if (!session) void startAudio();
@@ -527,6 +536,17 @@ export function createBrowserEngine(
           return changeRig({ ...rig, preset: action.preset });
         }); break;
         case "amp_kind": await edit(() => changeRig({ ...rig, ampMode: ampModes[action.kind] })); break;
+        case "nam_size": await edit(() => {
+          const capture = rig.captures[action.slot];
+          if (action.preset !== rig.preset || action.scene !== 0 || !capture?.size) {
+            throw new Error("This capture has a fixed NAM size.");
+          }
+          if (capture.size === action.size) return Promise.resolve();
+          rigGeneration++;
+          const captures: BrowserRig["captures"] = [...rig.captures];
+          captures[action.slot] = { ...capture, size: action.size };
+          return changeRig({ ...rig, captures });
+        }); break;
         case "reverb_mix": await edit(async () => {
           rig = { ...rig, mix: action.mix * 100 };
           if (session) {
@@ -537,23 +557,25 @@ export function createBrowserEngine(
           await persistRig();
         }); break;
         case "clear": await capture(action.slot, null); break;
-        case "retry_storage":
-          await edit(async () => {
-            if (settingsError) saveSettings();
-            if (rigError) await persistRig();
-          });
-          break;
-        case "copy": case "rename": case "analysis": case "scan": case "cancel_scan": case "play":
-          throw new Error("This control requires the local audio server.");
       }
     },
+    retryStorage() {
+      return edit(async () => {
+        if (settingsError) saveSettings();
+        if (rigError) await persistRig();
+      });
+    },
     importFile(slot, file) { return capture(slot, { file, name: file.name }); },
-    async applyTone(slot, tone, model, target, signal) {
+    async applyTone(slot, tone, model, target, signal, expectedModel) {
       if (target.preset !== rig.preset) return;
+      const source = rig.captures[slot]?.source;
+      if (expectedModel !== undefined && (source?.toneId !== tone.id || source.modelId !== expectedModel)) {
+        throw new Error("The capture changed before its variant could be downloaded.");
+      }
       const generation = ++rigGeneration;
       const included = await browserCatalog.download(tone, model, signal);
       if (closed || signal.aborted || rigGeneration !== generation) return;
-      await capture(slot, included, signal);
+      await capture(slot, included, signal, expectedModel !== undefined);
     },
   };
 }

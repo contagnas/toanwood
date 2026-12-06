@@ -9,6 +9,8 @@ export const feedSchema = z.enum(["trending", "latest", "favorited", "created", 
 export type Feed = z.infer<typeof feedSchema>;
 export const ampKindSchema = z.enum(["unknown", "head", "amp_and_cab"]);
 export type AmpKind = z.infer<typeof ampKindSchema>;
+export const namSizeSchema = z.enum(["full", "lite"]);
+export type NamSize = z.infer<typeof namSizeSchema>;
 
 export const userSchema = z.object({ username: z.string(), avatar_url: z.nullish(z.string()) });
 export const toneSchema = z.object({
@@ -32,7 +34,9 @@ export const captureSourceSchema = z.object({
   format: z.optional(z.string()), license: z.nullish(z.string()), downloadUrl: z.nullish(z.string()),
 });
 export type CaptureSource = z.infer<typeof captureSourceSchema>;
-export const captureSchema = z.object({ name: z.string(), source: z.nullish(captureSourceSchema) });
+export const captureSchema = z.object({
+  name: z.string(), source: z.nullish(captureSourceSchema), size: z.nullish(namSizeSchema),
+});
 export type Capture = z.infer<typeof captureSchema>;
 export const browserCaptureSchema = z.extend(captureSchema, { file: z.instanceof(File) });
 export type BrowserCapture = z.infer<typeof browserCaptureSchema>;
@@ -51,7 +55,7 @@ export type CatalogSelection = { slot: Slot; architecture: Architecture };
 export type CatalogPage<T> = { data: T[]; total_pages?: number | undefined };
 export interface CatalogService {
   session(): Promise<{ user?: CatalogUser | null | undefined; busy?: boolean | undefined; error?: string | null | undefined }>;
-  authorize(signal: AbortSignal, selection?: CatalogSelection): Promise<number | string | null | undefined>;
+  authorize(signal: AbortSignal, selection?: CatalogSelection): Promise<number | null>;
   feed(slot: Slot, feed: Feed, page: number): Promise<{ data: Tone[]; more: boolean }>;
   tone(id: number | string): Promise<Tone>;
   models(tone: Tone, architecture: Architecture, page: number): Promise<CatalogPage<Model>>;
@@ -69,10 +73,18 @@ export const defaultConfig: AudioConfig = {
 };
 export const levelsSchema = z.object({ input_db: z.number(), output_db: z.number(), muted: z.boolean() });
 export type Levels = z.infer<typeof levelsSchema>;
+export type LevelChanges = Partial<Levels>;
 export const rigNameSchema = z.object({ name: z.string(), scenes: z.array(z.string()) });
+export const activeRigSchema = z.object({ preset: z.number(), scene: z.number(), revision: z.number() });
 export const metersSchema = z.object({
   input_buffer: z.number(), output_buffer: z.number(), input_peaks: z.array(z.number()),
   cpu_percent: z.number(), xruns: z.number(),
+  capture_drops: z.optional(z.number()), playback_drops: z.optional(z.number()),
+  underruns: z.optional(z.number()), backend_xruns: z.optional(z.number()),
+  callback_peak_us: z.optional(z.number()), processing_peak_us: z.optional(z.number()),
+  input_wait_peak_us: z.optional(z.number()), realtime_denied: z.optional(z.number()),
+  capture_queued: z.optional(z.number()), playback_queued: z.optional(z.number()),
+  worker_policy: z.optional(z.enum(["default", "round_robin", "realtime_denied"])),
 });
 export const analysisSchema = z.object({
   enabled: z.boolean(), reference: z.number(), chord: z.nullable(z.string()),
@@ -85,8 +97,6 @@ export interface BrowserDiagnostics {
   device: number | undefined;
   quantum: number;
   warning: string;
-  dspFrames: number;
-  underruns: number;
 }
 export interface InputDevice {
   id: string;
@@ -97,10 +107,8 @@ export interface InputDevice {
   counts?: number[] | undefined;
 }
 
-export interface EngineState extends Target, Levels {
-  kind: "native" | "browser";
+interface CommonState extends Target {
   config: AudioConfig;
-  inputs: InputDevice[];
   outputs: { id: string; name: string }[];
   rigs: z.infer<typeof rigNameSchema>[];
   captures: (Capture | null)[];
@@ -113,39 +121,84 @@ export interface EngineState extends Target, Levels {
   stock_amp?: string | null | undefined;
   stock_room?: boolean;
   reverb_mix?: number | null;
-  backends?: string[];
-  scan?: { running: boolean; status: string | null };
-  meters?: z.infer<typeof metersSchema> | null;
-  analysis?: AnalysisState;
-  diagnostics?: BrowserDiagnostics | null;
   error?: string | null | undefined;
   storage_error?: string | null;
   deviceError?: string;
 }
 
-export type Control =
-  | ({ action: "levels" } & Levels)
+export interface NativeEngineState extends CommonState {
+  kind: "native";
+  levels: Levels | null;
+  backends: string[];
+  scan: { running: boolean; status: string | null };
+  active_rig: z.infer<typeof activeRigSchema> | null;
+  active_config: AudioConfig | null;
+  rig_revision: number | undefined;
+}
+
+export interface BrowserEngineState extends CommonState {
+  kind: "browser";
+  levels: Levels;
+}
+
+export type EngineState = NativeEngineState | BrowserEngineState;
+
+export interface NativeTelemetry {
+  kind: "native";
+  inputs: InputDevice[];
+  meters: z.infer<typeof metersSchema> | null;
+  analysis: AnalysisState | null;
+}
+
+export interface BrowserTelemetry {
+  kind: "browser";
+  inputs: InputDevice[];
+  diagnostics: BrowserDiagnostics | null;
+}
+
+export type EngineTelemetry = NativeTelemetry | BrowserTelemetry;
+
+export type SharedControl =
+  | ({ action: "levels" } & LevelChanges)
   | { action: "route"; config: AudioConfig }
   | ({ action: "rig" } & Target)
+  | (Target & (
+    | { action: "amp_kind"; kind: AmpKind }
+    | { action: "nam_size"; slot: Slot; size: NamSize }
+    | { action: "reverb_mix"; mix: number }
+    | { action: "clear"; slot: Slot }
+  ));
+
+export type NativeControl =
   | { action: "copy"; preset: number }
   | { action: "rename"; preset: number; name: string }
   | { action: "analysis"; enabled: boolean; reference: number }
-  | { action: "scan" | "cancel_scan" | "play" | "retry_storage" }
-  | ({ slot: Slot } & Target & (
-    | { action: "amp_kind"; kind: AmpKind }
-    | { action: "reverb_mix"; mix: number }
-    | { action: "clear" }
-  ));
+  | { action: "scan" | "cancel_scan" };
 
-export interface Engine {
-  store: Store<EngineState>;
+export type Control = SharedControl | NativeControl | { action: "retry_storage" };
+
+interface EngineBase<State, Telemetry> {
+  store: Pick<Store<State>, "get" | "subscribe">;
+  telemetry: Pick<Store<Telemetry>, "get" | "subscribe">;
   catalog: CatalogService;
   start(): Promise<void>;
   close(): void | Promise<void>;
-  control(action: Control): Promise<void>;
+  control(action: SharedControl): Promise<void>;
   importFile(slot: Slot, file: File): Promise<void>;
-  applyTone(slot: Slot, tone: Tone, model: Model, target: Target, signal: AbortSignal): Promise<void>;
+  applyTone(slot: Slot, tone: Tone, model: Model, target: Target, signal: AbortSignal, expectedModel?: number): Promise<void>;
 }
+
+export interface NativeEngine extends EngineBase<NativeEngineState, NativeTelemetry> {
+  kind: "native";
+  nativeControl(action: NativeControl): Promise<void>;
+}
+
+export interface BrowserEngine extends EngineBase<BrowserEngineState, BrowserTelemetry> {
+  kind: "browser";
+  retryStorage(): Promise<void>;
+}
+
+export type Engine = NativeEngine | BrowserEngine;
 
 export type Task = () => Promise<void>;
 export type Perform = (task: Task) => Promise<void>;
@@ -164,7 +217,6 @@ export const oauthCallbackSchema = z.object({
 export const workletStatusSchema = z.union([
   z.object({ ready: z.literal(true) }),
   z.object({ error: z.string() }),
-  z.object({ underruns: z.number() }),
 ]);
 
 export function errorMessage(error: unknown) {

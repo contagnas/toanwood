@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Catalog } from "./catalog.tsx";
+import { Catalog, VariantSelect } from "./catalog.tsx";
 import { createBrowserEngine } from "./browser.ts";
 import { connectFromPopup, createNativeEngine, findLocalServer, LocalAudioUnavailable, waitForLocalServer, type PairedConnection } from "./local-server.ts";
 import { SLOTS, httpsUrl } from "./tone3000.ts";
 
 import {
-  ampKindSchema, errorMessage, type AnalysisState, type AudioConfig, type CaptureSource,
-  type ControlHandler, type Engine, type EngineState, type InputDevice, type Levels, type Perform, type Slot, type Task,
+  ampKindSchema, errorMessage, namSizeSchema, type AnalysisState, type AudioConfig, type CaptureSource,
+  type ControlHandler, type Engine, type EngineState, type EngineTelemetry, type InputDevice, type Levels, type Perform, type Slot, type Task,
 } from "./types.ts";
 
 type LocalSetup = "starting" | "ready" | "unavailable" | null;
@@ -48,6 +48,17 @@ function Stage({ slot, state, engine, control, openCatalog, perform }: AudioCont
         {httpsUrl(source.image) && <img src={httpsUrl(source.image)} alt="" referrerPolicy="no-referrer" />}
         <span><img className="source-logo" src="./tone3000-logo.png" alt="TONE3000" /><span data-attribution>{source.title} · @{source.creator}</span></span>
       </button>}
+      {source?.modelId !== undefined && <VariantSelect
+        key={`${state.preset}:${state.scene}:${source.toneId}:${capture?.size ? "2" : "1"}`}
+        engine={engine} source={{ ...source, modelId: source.modelId }} architecture={capture?.size ? "2" : "1"}
+        slot={slot} target={target} disabled={disabled} perform={perform} />}
+      {capture?.size && <label>NAM size
+        <select value={capture.size} disabled={disabled} onChange={event =>
+          control({ ...target, action: "nam_size", size: namSizeSchema.parse(event.target.value) })}>
+          <option value="full">Full</option>
+          <option value="lite">Lite</option>
+        </select>
+      </label>}
       {slot === 1 && capture && <label>Capture type
         <select value={state.amp_kind ?? "unknown"} disabled={disabled}
           onChange={event => {
@@ -144,33 +155,35 @@ function GuitarInputs({ inputs, config, disabled, native, route }: {
   </fieldset>;
 }
 
-function GainControls({ state, control }: AudioControls) {
-  const [levels, setLevels] = useState({ input_db: state.input_db ?? 0, output_db: state.output_db ?? -12, muted: state.muted ?? false });
+function GainControls({ snapshot, native, control }: { snapshot: Levels; native: boolean; control: ControlHandler }) {
+  const [levels, setLevels] = useState(snapshot);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [applyingLevels, setApplyingLevels] = useState(false);
   const revision = useRef(0);
   const latest = useRef(levels);
+  const unsent = useRef<Partial<Levels>>({});
   useEffect(() => {
     if (!applyingLevels) {
-      const next = { input_db: state.input_db ?? 0, output_db: state.output_db ?? -12, muted: state.muted ?? false };
-      latest.current = next;
-      setLevels(next);
+      latest.current = snapshot;
+      setLevels(snapshot);
     }
-  }, [state.input_db, state.output_db, state.muted, applyingLevels]);
+  }, [snapshot, applyingLevels]);
   useEffect(() => () => clearTimeout(timer.current), []);
   function change(patch: Partial<Levels>) {
     latest.current = { ...latest.current, ...patch };
+    unsent.current = { ...unsent.current, ...patch };
     setLevels(latest.current);
     clearTimeout(timer.current);
     setApplyingLevels(true);
     const request = ++revision.current;
-    const action = { ...latest.current, action: "levels" as const };
     const apply = () => {
-      void control(action).finally(() => {
+      const changes = unsent.current;
+      unsent.current = {};
+      void control({ action: "levels", ...changes }).finally(() => {
         if (request === revision.current) setApplyingLevels(false);
       });
     };
-    if (state.kind === "native" && !("muted" in patch)) timer.current = setTimeout(apply, 75);
+    if (native && !("muted" in patch)) timer.current = setTimeout(apply, 75);
     else apply();
   }
   return <>
@@ -183,7 +196,7 @@ function GainControls({ state, control }: AudioControls) {
   </>;
 }
 
-function Analysis({ data, control }: { data: AnalysisState | undefined; control: ControlHandler }) {
+function Analysis({ data, control }: { data: AnalysisState | null; control: ControlHandler }) {
   if (!data) return null;
   const pitch = data.pitch;
   return <details className="input-analysis" open={data.enabled || undefined}>
@@ -201,36 +214,56 @@ function Analysis({ data, control }: { data: AnalysisState | undefined; control:
   </details>;
 }
 
-function Diagnostics({ state }: { state: EngineState }) {
+function Diagnostics({ state, telemetry }: { state: EngineState; telemetry: EngineTelemetry }) {
   const fmt = (value?: number) => value !== undefined && Number.isFinite(value) ? `${(value * 1000).toFixed(1)} ms` : "Unavailable";
-  const browser = state.diagnostics;
-  const native = state.meters;
+  const browser = telemetry.kind === "browser" ? telemetry.diagnostics : null;
+  const native = telemetry.kind === "native" ? telemetry.meters : null;
+  const frames = (state.kind === "native" ? state.active_config : null)?.buffer_frames ?? state.config.buffer_frames;
   return <>
     {browser?.warning && <p className="buffer-warning" role="status">{browser.warning}</p>}
-    {native && state.config.buffer_frames && Math.max(native.input_buffer, native.output_buffer) > state.config.buffer_frames &&
-      <p className="buffer-warning" role="status">Requested {state.config.buffer_frames} frames. The device reports {native.input_buffer} input and {native.output_buffer} output frames.</p>}
+    {native && frames && Math.max(native.input_buffer, native.output_buffer) > frames &&
+      <p className="buffer-warning" role="status">Requested {frames} frames. The device reports {native.input_buffer} input and {native.output_buffer} output frames.</p>}
     {browser && <>
       <div className="setup-foot">48 kHz · {browser.quantum}-frame browser blocks</div>
       <dl className="latency">
         <div><dt>Capture estimate</dt><dd>{fmt(browser.capture)}</dd></div>
         <div><dt>Browser output estimate</dt><dd>{fmt(browser.playback)}</dd></div>
         <div><dt>Output device estimate</dt><dd>{fmt(browser.device)}</dd></div>
-        <div><dt>DSP worker buffer</dt><dd>{fmt(browser.dspFrames / 48000)}</dd></div>
-        <div><dt>DSP underruns</dt><dd>{browser.underruns}</dd></div>
       </dl>
     </>}
     {native && <>
       <div className="setup-foot">48 kHz · Native audio</div>
       <dl className="latency">
         <div><dt>DSP load</dt><dd>{native.cpu_percent.toFixed(1)}%</dd></div>
-        <div><dt>Device buffers</dt><dd>{native.input_buffer} / {native.output_buffer} frames</dd></div>
-        <div><dt>Dropouts</dt><dd>{native.xruns}</dd></div>
       </dl>
+      <details className="dsp-details">
+        <summary>DSP diagnostics</summary>
+        <dl className="latency">
+          <div><dt>Device buffers</dt><dd>{native.input_buffer} / {native.output_buffer} frames</dd></div>
+          <div><dt>Dropouts</dt><dd>{native.xruns}</dd></div>
+          {native.processing_peak_us !== undefined &&
+            <div><dt>Peak DSP block</dt><dd>{fmt(native.processing_peak_us / 1_000_000)}</dd></div>}
+          {native.input_wait_peak_us !== undefined &&
+            <div><dt>Peak input queue wait</dt><dd>{fmt(native.input_wait_peak_us / 1_000_000)}</dd></div>}
+          {native.worker_policy && <div><dt>DSP scheduling</dt><dd>
+            {native.worker_policy === "round_robin" ? "Real-time" : native.worker_policy === "realtime_denied" ? "Default (real-time denied)" : "Default"}
+          </dd></div>}
+          {native.callback_peak_us !== undefined &&
+            <div><dt>Peak callback</dt><dd>{fmt(native.callback_peak_us / 1_000_000)}</dd></div>}
+          {native.capture_queued !== undefined && native.playback_queued !== undefined &&
+            <div><dt>Queued frames</dt><dd>{native.capture_queued} input / {native.playback_queued} output</dd></div>}
+          {native.capture_drops !== undefined &&
+            <div><dt>Capture drops · Output drops · Underruns · Backend xruns</dt>
+              <dd>{native.capture_drops} · {native.playback_drops} · {native.underruns} · {native.backend_xruns}</dd></div>}
+        </dl>
+      </details>
+      {Boolean(native.realtime_denied) && <p className="buffer-warning" role="status">The device backend could not obtain real-time audio scheduling.</p>}
     </>}
   </>;
 }
 
-function AudioSetup({ state, control }: AudioControls) {
+function AudioSetup({ state, control, engine }: AudioControls & { engine: Engine }) {
+  const telemetry = useSyncExternalStore<EngineTelemetry>(engine.telemetry.subscribe, engine.telemetry.get);
   const config = state.config;
   const native = state.kind === "native";
   const route: Route = patch => control({ action: "route", config: { ...config, ...patch } });
@@ -244,7 +277,7 @@ function AudioSetup({ state, control }: AudioControls) {
       <option value="default">System default</option>
       {state.backends?.map(backend => <option key={backend}>{backend}</option>)}
     </select></label>}
-    <GuitarInputs inputs={state.inputs} config={config} disabled={state.busy} native={native} route={route} />
+    <GuitarInputs inputs={telemetry.inputs} config={config} disabled={state.busy} native={native} route={route} />
     {native && <>
       <button type="button" disabled={state.busy} onClick={() => control({ action: state.scan?.running ? "cancel_scan" : "scan" })}>
         {state.scan?.running ? "Cancel input scan" : "Find native inputs"}
@@ -276,8 +309,8 @@ function AudioSetup({ state, control }: AudioControls) {
       </select></label>
     </details>}
     <hr />
-    <GainControls state={state} control={control} />
-    <Analysis data={state.analysis} control={control} />
+    {state.levels && <GainControls snapshot={state.levels} native={native} control={control} />}
+    {telemetry.kind === "native" && <Analysis data={telemetry.analysis} control={control} />}
     {(state.status || state.error || state.deviceError) &&
       <p className="hint" id="status" data-error={Boolean(state.error || state.deviceError)} role="status">
         {state.error || state.deviceError || state.status}
@@ -287,25 +320,45 @@ function AudioSetup({ state, control }: AudioControls) {
       {state.kind === "browser" &&
         <button type="button" disabled={state.busy} onClick={() => control({ action: "retry_storage" })}>Save current settings and rig</button>}
     </>}
-    <Diagnostics state={state} />
+    <Diagnostics state={state} telemetry={telemetry} />
   </aside>;
 }
 
 function EngineView({ engine, connect, connecting, connectionError, localSetup }: {
   engine: Engine; connect(): Promise<void>; connecting: boolean; connectionError: string; localSetup: LocalSetup;
 }) {
-  const state = useSyncExternalStore(engine.store.subscribe, engine.store.get);
+  const state = useSyncExternalStore<EngineState>(engine.store.subscribe, engine.store.get);
   const [catalog, setCatalog] = useState<CatalogTarget | null>(null);
   const [error, setError] = useState("");
   const perform = useCallback(async (task: Task) => {
     setError("");
     try { await task(); } catch (error) { setError(errorMessage(error)); }
   }, []);
-  const control: ControlHandler = action => perform(() => engine.control(action));
+  const control: ControlHandler = action => perform(async () => {
+    switch (action.action) {
+      case "copy": case "rename": case "analysis": case "scan": case "cancel_scan":
+        if (engine.kind === "native") await engine.nativeControl(action);
+        break;
+      case "retry_storage":
+        if (engine.kind === "browser") await engine.retryStorage();
+        break;
+      case "levels": case "route": case "rig": case "amp_kind": case "nam_size": case "reverb_mix": case "clear":
+        await engine.control(action);
+        break;
+    }
+  });
   const audioState = state.playing ? "running" : state.busy ? "starting" : "stopped";
+  const active = state.kind === "native" ? state.active_rig : null;
+  const activeName = active && state.rigs[active.preset]?.name;
+  const rigChanging = state.kind === "native" && active && (
+    active.preset !== state.preset || active.scene !== state.scene ||
+    state.rig_revision !== undefined && active.revision !== state.rig_revision
+  );
   return <>
     <TopBar>
-      <span id="audio-state" data-state={audioState}>{state.playing ? "Playing" : state.busy ? "Opening audio" : "Audio idle"}</span>
+      <span id="audio-state" data-state={audioState}>
+        {state.playing ? activeName ? `Playing ${activeName}` : "Playing" : state.busy ? "Opening audio" : "Audio idle"}
+      </span>
       <span className="engine-name">{state.kind === "native" ? "Local audio" : "Browser audio"}</span>
       {state.kind === "browser" && <button type="button" disabled={connecting} onClick={connect}>
         {localSetup === "starting" ? "Starting ToanWood Local…" : connecting ? "Connecting…" : localSetup === "ready" ? "Pair local audio" : "Connect local audio"}
@@ -314,6 +367,9 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
     <main>
       <section aria-labelledby="rig-title" className="rig">
         <div className="section-head"><h1 id="rig-title">Signal chain</h1><RigPicker state={state} control={control} /></div>
+        {rigChanging && (state.busy || state.error) && <p className="hint" role="status">
+          {state.busy ? "Preparing the selected rig…" : "The previous rig is still playing."}
+        </p>}
         {(error || connectionError) && <p className="hint notice" data-error="true" role="status">{error || connectionError}</p>}
         {state.kind === "browser" && localSetup && <div className="local-setup">
           {localSetup === "ready"
@@ -328,7 +384,7 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
           openCatalog={(slot, source) => setCatalog({ slot, source })} perform={perform} />)}</ol>
         <div className="endpoint"><span aria-hidden="true" />Audio output</div>
       </section>
-      <AudioSetup state={state} control={control} />
+      <AudioSetup state={state} control={control} engine={engine} />
     </main>
     {catalog && <Catalog {...catalog} engine={engine} onClose={() => setCatalog(null)} />}
   </>;

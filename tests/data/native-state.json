@@ -1,0 +1,138 @@
+{
+  "active_config": {
+    "backend": "default",
+    "buffer_frames": 128,
+    "channel": 0,
+    "input": "default",
+    "input_channels": 2,
+    "latency_us": 0,
+    "output": "default",
+    "output_channels": 2
+  },
+  "active_rig": {
+    "preset": 0,
+    "revision": 12,
+    "scene": 0
+  },
+  "amp_kind": null,
+  "analysis": {
+    "chord": null,
+    "chroma": null,
+    "enabled": false,
+    "pitch": null,
+    "reference": 440.0,
+    "signal": false
+  },
+  "backend": null,
+  "busy": true,
+  "captures": [
+    null,
+    null,
+    null,
+    null
+  ],
+  "config": {
+    "backend": "default",
+    "buffer_frames": 128,
+    "channel": 0,
+    "input": "default",
+    "input_channels": 2,
+    "latency_us": 0,
+    "output": "default",
+    "output_channels": 2
+  },
+  "error": null,
+  "input_db": 3.0,
+  "meters": {
+    "backend_xruns": 0,
+    "blocks": 0,
+    "callback_peak_us": 0,
+    "capture_drops": 0,
+    "capture_queued": 0,
+    "clipped": 0,
+    "cpu_percent": 0.0,
+    "input_buffer": 0,
+    "input_peak": 0.0,
+    "input_peaks": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "input_wait_peak_us": 0,
+    "output_buffer": 0,
+    "output_peak": 0.0,
+    "playback_drops": 0,
+    "playback_queued": 0,
+    "processing_peak_us": 0,
+    "queued_frames": 0,
+    "realtime_denied": 0,
+    "stopped": false,
+    "underruns": 0,
+    "worker_policy": "default",
+    "xruns": 0
+  },
+  "muted": true,
+  "output_db": -10.0,
+  "playing": true,
+  "preset": 1,
+  "requested": true,
+  "reverb_mix": null,
+  "rig_revision": 0,
+  "rigs": [
+    {
+      "name": "Dry",
+      "scenes": []
+    },
+    {
+      "name": "Clean",
+      "scenes": []
+    },
+    {
+      "name": "Crunch",
+      "scenes": []
+    },
+    {
+      "name": "Room",
+      "scenes": []
+    }
+  ],
+  "scan": {
+    "reports": [],
+    "running": false,
+    "status": null
+  },
+  "scene": 0,
+  "standard_chain": true,
+  "stock_amp": "Clean shaping (built in)",
+  "stock_room": false,
+  "storage_error": null
+}

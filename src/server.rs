@@ -27,7 +27,9 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use toanwood::{
     Result,
     audio::{self, Config, scan},
-    preset::{CaptureImport, CaptureSource, IrImport, Library, NamImport, NamKind, RigSlot},
+    preset::{
+        CaptureImport, CaptureSource, IrImport, Library, NamImport, NamKind, NamSize, RigSlot,
+    },
 };
 use url::Url;
 
@@ -96,9 +98,9 @@ enum Action {
         config: Config,
     },
     Levels {
-        input_db: f32,
-        output_db: f32,
-        muted: bool,
+        input_db: Option<f32>,
+        output_db: Option<f32>,
+        muted: Option<bool>,
     },
     Rig {
         preset: usize,
@@ -119,6 +121,11 @@ enum Action {
         preset: usize,
         scene: usize,
         kind: NamKind,
+    },
+    NamSize {
+        #[serde(flatten)]
+        target: Target,
+        size: NamSize,
     },
     ReverbMix {
         preset: usize,
@@ -146,7 +153,7 @@ impl Native {
         let stamp = self.stamp();
         let setup = &mut self.setup;
         setup.session.poll();
-        if self.pending && !setup.session.busy {
+        if self.pending && !setup.session.busy() {
             self.pending = false;
             if self.play {
                 setup
@@ -207,11 +214,46 @@ impl Native {
         target: Target,
         capture: CaptureImport,
         source: Option<CaptureSource>,
+        expected_model: Option<u64>,
     ) -> Result<()> {
         self.edit_rig(target, |library, slot| {
+            let (size, amp_kind) = if let Some(expected) = expected_model {
+                let previous = library.capture_source(target.preset, target.scene, slot);
+                if !previous.is_some_and(|previous| {
+                    source
+                        .as_ref()
+                        .is_some_and(|source| previous.tone_id == source.tone_id)
+                        && previous
+                            .model
+                            .as_ref()
+                            .is_some_and(|model| model.id == expected)
+                }) {
+                    return Err("The capture changed while its variant was downloading".into());
+                }
+                let kind = if slot == RigSlot::Amp {
+                    library
+                        .nam_at(target.preset, target.scene, slot)
+                        .map(|(_, kind)| kind)
+                } else {
+                    None
+                };
+                (library.nam_size(target.preset, target.scene, slot), kind)
+            } else {
+                (None, None)
+            };
             match capture {
-                CaptureImport::Nam(capture) => {
-                    library.set_nam(target.preset, target.scene, slot, capture)?
+                CaptureImport::Nam(mut capture) => {
+                    if let Some(kind) = amp_kind {
+                        capture.kind = kind;
+                    }
+                    library.set_nam(target.preset, target.scene, slot, capture)?;
+                    if size == Some(NamSize::Lite)
+                        && library
+                            .nam_size(target.preset, target.scene, slot)
+                            .is_some()
+                    {
+                        library.set_nam_size(target.preset, target.scene, slot, NamSize::Lite)?;
+                    }
                 }
                 CaptureImport::Ir(capture) if slot.ir() == Some(capture.kind) => {
                     library.set_ir(target.preset, target.scene, capture)?
@@ -251,14 +293,22 @@ impl Native {
                 output_db,
                 muted,
             } => {
-                if !(-36.0..=24.0).contains(&input_db) || !(-60.0..=6.0).contains(&output_db) {
+                if input_db.is_some_and(|value| !(-36.0..=24.0).contains(&value))
+                    || output_db.is_some_and(|value| !(-60.0..=6.0).contains(&value))
+                {
                     return Err("Audio gain is outside the supported range".into());
                 }
-                setup.input_db = input_db;
-                setup.output_db = output_db;
-                setup.session.controls.set_input(input_db);
-                setup.session.controls.set_output(output_db);
-                setup.session.controls.mute.store(muted, Ordering::Relaxed);
+                if let Some(input_db) = input_db {
+                    setup.input_db = input_db;
+                    setup.session.controls.set_input(input_db);
+                }
+                if let Some(output_db) = output_db {
+                    setup.output_db = output_db;
+                    setup.session.controls.set_output(output_db);
+                }
+                if let Some(muted) = muted {
+                    setup.session.controls.mute.store(muted, Ordering::Relaxed);
+                }
             }
             Action::Rig { preset, scene } => {
                 setup.session.library.graph(preset, scene)?;
@@ -292,6 +342,9 @@ impl Native {
                     |l, _| l.set_amp_kind(preset, scene, kind),
                 )?;
             }
+            Action::NamSize { target, size } => self.edit_rig(target, |library, slot| {
+                library.set_nam_size(target.preset, target.scene, slot, size)
+            })?,
             Action::ReverbMix { preset, scene, mix } => {
                 if !(0.0..=1.0).contains(&mix) {
                     return Err("Reverb mix must be between zero and one".into());
@@ -368,16 +421,23 @@ impl Native {
                 Some(kind) => library.ir_name(*preset, *scene, kind),
                 None => library.nam_at(*preset, *scene, slot).map(|(name, _)| name),
             };
-            name.map(|name| json!({"name": name, "source": library.capture_source(*preset, *scene, slot)}))
+            name.map(|name| {
+                json!({
+                    "name": name,
+                    "size": library.nam_size(*preset, *scene, slot),
+                    "source": library.capture_source(*preset, *scene, slot),
+                })
+            })
         });
         let analysis = &session.controls.analysis;
         let reading = analysis.reading();
         json!({
             "config": config, "backend": config.backend_name().ok(), "requested": self.play,
-            "busy": session.busy || self.pending, "playing": session.active.is_some(),
+            "busy": session.busy() || self.pending, "playing": session.active.is_some(),
             "error": session.error, "storage_error": workspace.as_ref().and_then(|w| w.error.as_ref()).or(settings.error.as_ref()),
             "input_db": input_db, "output_db": output_db, "muted": session.controls.mute.load(Ordering::Relaxed),
             "preset": preset, "scene": scene, "rigs": racks, "captures": captures,
+            "rig_revision": library.revision(*preset, *scene),
             "standard_chain": library.uses_standard_chain(*preset, *scene),
             "amp_kind": library.nam_at(*preset, *scene, RigSlot::Amp).map(|(_, kind)| kind),
             "stock_amp": library.stock_amp_label(*preset, *scene),
@@ -462,7 +522,6 @@ fn embedded_asset(name: &str) -> Option<&'static [u8]> {
         "tone3000-callback.js",
         "style.css",
         "worklet.js",
-        "dsp-worker.js",
         "browser_dsp.wasm",
         "tone3000-logo.png",
         "tone3000-callback.html",
@@ -703,14 +762,19 @@ impl App {
                     CaptureImport::Nam(NamImport::read(name, String::new(), data.as_slice())?)
                 };
                 let mut native = self.native.lock().unwrap();
-                native.install(target, capture, None)?;
+                native.install(target, capture, None, None)?;
                 Ok(native.state())
             }
             (Method::Post, "/catalog/apply") => {
                 let requested: catalog::Apply = json_body(request)?;
                 let (capture, source) = self.catalog.download(&requested)?;
                 let mut native = self.native.lock().unwrap();
-                native.install(requested.target, capture, Some(source))?;
+                native.install(
+                    requested.target,
+                    capture,
+                    Some(source),
+                    requested.expected_model,
+                )?;
                 Ok(native.state())
             }
             (method, path) if path.starts_with("/catalog/") => {
@@ -904,6 +968,56 @@ pub fn run(mut setup: Setup, options: Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_state_contract() {
+        let config = Config::default();
+        let mut session =
+            Session::new(toanwood::preset::Library::factory().unwrap(), 3.0, -10.0).unwrap();
+        session.active = Some(crate::session::Active {
+            preset: 0,
+            scene: 0,
+            config: config.clone(),
+            revision: 12,
+            meters: Arc::default(),
+        });
+        let mut settings = AudioSettings::open(None);
+        settings.error = None;
+        let mut native = Native {
+            setup: Setup {
+                session,
+                settings,
+                workspace: None,
+                config,
+                preset: 1,
+                scene: 0,
+                input_db: 3.0,
+                output_db: -10.0,
+            },
+            play: true,
+            pending: false,
+            search: None,
+            reports: vec![],
+            search_status: None,
+        };
+        native
+            .control(Action::Levels {
+                input_db: None,
+                output_db: None,
+                muted: Some(true),
+            })
+            .unwrap();
+        native.pending = true;
+        let mut snapshot = native.state();
+        snapshot["backend"] = Value::Null; // Depends on which backends are available on the test machine.
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/data/native-state.json")).unwrap();
+        assert!(
+            snapshot == fixture,
+            "Native state fixture:\n{}",
+            serde_json::to_string_pretty(&snapshot).unwrap()
+        );
+    }
 
     #[test]
     fn allowed_origins_are_exact_and_secure() {

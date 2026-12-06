@@ -3,7 +3,7 @@ use toanwood::{
     BLOCK, Result,
     effects::{Buffer, db},
     graph::Graph,
-    preset::{IrImport, IrKind, Library, NamImport, NamKind, RigSlot},
+    preset::{IrImport, IrKind, Library, NamImport, NamKind, NamSize, RigSlot},
 };
 
 const MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
@@ -21,7 +21,7 @@ struct Engine {
 }
 
 impl Engine {
-    fn load_capture(&mut self, slot: u32, amp_mode: u32, mix: f32) -> Result<()> {
+    fn load_capture(&mut self, slot: u32, amp_mode: u32, mix: f32, lite: bool) -> Result<()> {
         let bytes = std::mem::take(&mut self.capture);
         let bytes = bytes.as_slice();
         match slot {
@@ -33,6 +33,10 @@ impl Engine {
                 };
                 let capture = NamImport::read(slot.label(), String::new(), bytes)?;
                 self.library.set_nam(self.preset, 0, slot, capture)?;
+                if lite {
+                    self.library
+                        .set_nam_size(self.preset, 0, slot, NamSize::Lite)?;
+                }
                 if slot == RigSlot::Amp && amp_mode != 0 {
                     let kind = if amp_mode == 1 {
                         NamKind::Head
@@ -133,8 +137,8 @@ pub extern "C" fn capture_buffer(size: usize) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn load_capture(slot: u32, amp_mode: u32, mix: f32) -> u32 {
-    configure(|engine| engine.load_capture(slot, amp_mode, mix))
+pub extern "C" fn load_capture(slot: u32, amp_mode: u32, mix: f32, lite: u32) -> u32 {
+    configure(|engine| engine.load_capture(slot, amp_mode, mix, lite != 0))
 }
 
 #[unsafe(no_mangle)]

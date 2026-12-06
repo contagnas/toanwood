@@ -63,21 +63,54 @@ monitoring to hear only the processed signal. Bundled presets and local NAM
 models work offline.
 "#;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Open,
+    Gui,
+    Play,
+    Serve,
+    Launch,
+    Help,
+    #[cfg(target_os = "linux")]
+    RegisterLaunch,
+    Backends,
+    Devices,
+    List,
+    Render,
+    Demo,
+}
+
 struct Args {
-    command: String,
+    command: Command,
     values: HashMap<String, String>,
 }
 impl Args {
     fn parse() -> Result<Self> {
         let mut input = std::env::args().skip(1).peekable();
-        let command = if input.peek().is_some_and(|v| !v.starts_with('-')) {
-            input.next().unwrap()
+        let command = if input.peek().is_some_and(|value| !value.starts_with('-')) {
+            input.next()
         } else {
-            "open".into()
+            None
         };
-        if command.starts_with("toanwood:") && (command != START_URI || input.peek().is_some()) {
-            return Err("Invalid ToanWood launch URL".into());
-        }
+        let command = match command.as_deref().unwrap_or("open") {
+            "open" => Command::Open,
+            "gui" => Command::Gui,
+            "play" => Command::Play,
+            "serve" => Command::Serve,
+            START_URI if input.peek().is_none() => Command::Launch,
+            "help" => Command::Help,
+            #[cfg(target_os = "linux")]
+            "register-launch" => Command::RegisterLaunch,
+            "backends" => Command::Backends,
+            "devices" => Command::Devices,
+            "list" => Command::List,
+            "render" => Command::Render,
+            "demo" => Command::Demo,
+            value if value.starts_with("toanwood:") => {
+                return Err("Invalid ToanWood launch URL".into());
+            }
+            value => return Err(format!("unknown command {value}; use --help").into()),
+        };
         let mut values = HashMap::new();
         let allowed = [
             "backend",
@@ -106,7 +139,7 @@ impl Args {
         while let Some(key) = input.next() {
             if key == "--help" || key == "-h" {
                 return Ok(Self {
-                    command: "help".into(),
+                    command: Command::Help,
                     values,
                 });
             }
@@ -135,11 +168,16 @@ impl Args {
         Ok(value)
     }
     fn integer(&self, key: &str, default: usize, min: usize, max: usize) -> Result<usize> {
-        let value = self.number(key, default as f32, min as f32, max as f32)?;
-        if value.fract() != 0.0 {
-            return Err(format!("--{key} must be an integer").into());
+        let value = match self.values.get(key) {
+            Some(value) => value
+                .parse::<usize>()
+                .map_err(|_| format!("--{key} must be an integer"))?,
+            None => default,
+        };
+        if !(min..=max).contains(&value) {
+            return Err(format!("--{key} must be between {min} and {max}").into());
         }
-        Ok(value as usize)
+        Ok(value)
     }
     fn config(&self, saved: &Config) -> Result<Config> {
         let backend = self.value("backend", &saved.backend);
@@ -191,7 +229,7 @@ fn demo_input() -> Vec<[f32; 2]> {
 
 fn render(library: &Library, preset: usize, scene: usize, args: &Args) -> Result<()> {
     let mut graph = Graph::new(library.graph(preset, scene)?, library)?;
-    let mut source = if args.command == "demo" {
+    let mut source = if args.command == Command::Demo {
         demo_input()
     } else {
         let bytes = std::fs::read(
@@ -255,24 +293,20 @@ fn run() -> Result<()> {
     {
         std::env::set_current_dir(directory)?;
     }
-    let mut args = Args::parse()?;
-    let activated = args.command == START_URI;
-    if activated {
-        args.command = "serve".into();
-    }
-    if args.command == "help" {
+    let args = Args::parse()?;
+    if args.command == Command::Help {
         print!("{HELP}");
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    if args.command == "register-launch" {
+    if args.command == Command::RegisterLaunch {
         return launcher::register();
     }
-    if args.command == "backends" {
+    if args.command == Command::Backends {
         println!("default\n{}", audio::backends().join("\n"));
         return Ok(());
     }
-    if args.command == "devices" {
+    if args.command == Command::Devices {
         for d in audio::devices(args.value("backend", "default"))? {
             println!(
                 "{} [{}]\n  {}\n  {}",
@@ -288,10 +322,12 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
-    let use_workspace = matches!(args.command.as_str(), "open" | "gui" | "play" | "serve")
-        && !["archive", "nam", "ir", "reverb-ir"]
-            .iter()
-            .any(|flag| args.values.contains_key(*flag));
+    let use_workspace = matches!(
+        args.command,
+        Command::Open | Command::Gui | Command::Play | Command::Serve | Command::Launch
+    ) && !["archive", "nam", "ir", "reverb-ir"]
+        .iter()
+        .any(|flag| args.values.contains_key(*flag));
     let (workspace, saved) = if use_workspace {
         let (workspace, saved) = workspace::Workspace::load();
         (Some(workspace), saved)
@@ -316,7 +352,7 @@ fn run() -> Result<()> {
         .get("nam")
         .map(|path| library.add_nam(NamImport::open(Path::new(path))?))
         .transpose()?;
-    if args.command == "list" {
+    if args.command == Command::List {
         for p in &library.presets {
             println!("{}", p.name);
             for (i, s) in p.scenes.iter().enumerate() {
@@ -347,10 +383,10 @@ fn run() -> Result<()> {
             library.set_ir(selected, scene, IrImport::open(Path::new(path), kind)?)?;
         }
     }
-    match args.command.as_str() {
-        "open" | "gui" | "play" | "serve" => {
+    match args.command {
+        Command::Open | Command::Gui | Command::Play | Command::Serve | Command::Launch => {
             let mut settings = settings::AudioSettings::load();
-            let start = args.command == "play" || settings.has_saved_routing();
+            let start = args.command == Command::Play || settings.has_saved_routing();
             let config = args.config(&settings.saved.config)?;
             let input_db = args.number("input-db", settings.saved.input_db, -36.0, 24.0)?;
             let output_db = args.number("output-db", settings.saved.output_db, -60.0, 6.0)?;
@@ -359,8 +395,9 @@ fn run() -> Result<()> {
             let port = args.integer("port", 44100, 1, 65535)? as u16;
             let options = server::Options {
                 port,
-                open_browser: args.command != "serve",
-                reuse_existing: activated || args.command == "open" && args.values.is_empty(),
+                open_browser: matches!(args.command, Command::Open | Command::Gui | Command::Play),
+                reuse_existing: args.command == Command::Launch
+                    || args.command == Command::Open && args.values.is_empty(),
                 start_audio: start,
                 web_root: args.values.get("web-root").map(PathBuf::from),
                 extra_origins: std::env::var("TOANWOOD_ALLOWED_ORIGINS")
@@ -391,8 +428,8 @@ fn run() -> Result<()> {
                 options,
             )
         }
-        "render" | "demo" => render(&library, selected, scene, &args),
-        _ => Err(format!("unknown command {}; use --help", args.command).into()),
+        Command::Render | Command::Demo => render(&library, selected, scene, &args),
+        _ => unreachable!("these commands return before loading a rig"),
     }
 }
 fn main() {
@@ -449,7 +486,7 @@ mod tests {
     #[test]
     fn integer_cli_settings_do_not_silently_truncate() {
         let args = Args {
-            command: "gui".into(),
+            command: Command::Open,
             values: HashMap::from([("channel".into(), "1.5".into())]),
         };
         assert!(args.config(&Config::default()).is_err());

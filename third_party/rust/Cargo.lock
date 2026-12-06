@@ -524,6 +524,7 @@ dependencies = [
  "getrandom 0.4.3",
  "goblin",
  "hound",
+ "libc",
  "nam-rs",
  "portable-atomic",
  "pulseaudio",

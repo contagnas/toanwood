@@ -6,7 +6,7 @@ use std::{
 
 use crate::Result;
 
-const VERSION: &str = "0.2.2";
+const VERSION: &str = "0.2.4";
 const NAME: &str = "ToanWood Local";
 const ID: &str = "com.toanwood.local";
 

@@ -3,7 +3,7 @@ import { GEAR_LABELS, SLOTS, httpsUrl } from "./tone3000.ts";
 
 import {
   architectureSchema, errorMessage, feedSchema, type Architecture, type CaptureSource, type CatalogUser,
-  type Engine, type Feed, type Model, type Slot, type Task, type Tone,
+  type Engine, type Feed, type Model, type Perform, type Slot, type Target, type Task, type Tone,
 } from "./types.ts";
 
 type ChooseModel = (tone: Tone, model: () => Model | undefined | Promise<Model | undefined>, close: boolean) => void;
@@ -16,6 +16,82 @@ interface Variants {
 
 const feeds: [Feed, string][] = [["trending", "Trending"], ["latest", "Latest"], ["favorited", "Favorites"], ["created", "Created"], ["downloaded", "Downloaded"]];
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+export function VariantSelect({ engine, source, architecture, slot, target, disabled, perform }: {
+  engine: Engine; source: CaptureSource & { modelId: number }; architecture: Architecture;
+  slot: Slot; target: Target; disabled: boolean; perform: Perform;
+}) {
+  const service = engine.catalog;
+  const [initial] = useState(source.modelId);
+  const [loaded, setLoaded] = useState<{ tone: Tone; models: Model[] } | null>(null);
+  const [failure, setFailure] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [applying, setApplying] = useState(false);
+
+  useEffect(() => {
+    const request = new AbortController();
+    setFailure("");
+    async function read(tone: Tone, version: Architecture) {
+      const models = new Map<number, Model>();
+      let page = 0;
+      let more = true;
+      while (more && !request.signal.aborted) {
+        const response = await service.models(tone, version, ++page);
+        for (const model of response.data) models.set(model.id, model);
+        more = page < (response.total_pages ?? 1);
+      }
+      return [...models.values()];
+    }
+    void (async () => {
+      try {
+        const tone = await service.tone(source.toneId);
+        let models = await read(tone, architecture);
+        if (tone.format === "nam" && !models.some(model => model.id === initial)) {
+          const alternate = await read(tone, architecture === "2" ? "1" : "2");
+          if (alternate.some(model => model.id === initial)) models = alternate;
+        }
+        if (!request.signal.aborted) setLoaded({ tone, models });
+      } catch (error) {
+        if (!request.signal.aborted) setFailure(errorMessage(error));
+      }
+    })();
+    return () => request.abort();
+  }, [service, source.toneId, architecture, initial, attempt]);
+
+  const selection = useRef<AbortController | null>(null);
+  useEffect(() => () => selection.current?.abort(), []);
+  const current = source.modelId;
+  const models = loaded?.models ?? [];
+  return <>
+    <label>Variant
+      <select value={current} disabled={disabled || applying || !models.some(model => model.id !== current)}
+        onChange={event => {
+          const next = models.find(model => model.id === Number(event.target.value));
+          if (!loaded || !next || next.id === current) return;
+          selection.current?.abort();
+          const request = new AbortController();
+          selection.current = request;
+          setApplying(true);
+          void perform(async () => {
+            try {
+              await engine.applyTone(slot, loaded.tone, next, target, request.signal, current);
+            } catch (error) {
+              if (!request.signal.aborted) throw error;
+            }
+          }).finally(() => {
+            if (!request.signal.aborted) setApplying(false);
+          });
+        }}>
+        {!models.some(model => model.id === current) && <option value={current}>{source.model ?? "Current variant"}</option>}
+        {models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}
+      </select>
+    </label>
+    {!loaded && !failure && <span className="stage-note" role="status">Loading variants…</span>}
+    {failure && <div className="stage-note" role="status">{failure}{" "}
+      <button type="button" disabled={disabled} onClick={() => setAttempt(previous => previous + 1)}>Retry variants</button>
+    </div>}
+  </>;
+}
 
 function Picture({ url, className }: { url?: string | null | undefined; className: string }) {
   const src = httpsUrl(url);
@@ -99,11 +175,11 @@ export function Catalog({ engine, slot, source, onClose }: {
   const [user, setUser] = useState<CatalogUser | null>(null);
   const [feed, setFeed] = useState<Feed>("trending");
   const [architecture, setArchitecture] = useState<Architecture>("2");
-  const [entries, setEntries] = useState<Tone[]>([]);
-  const [opened, setOpened] = useState<Tone | null>(null);
-  const [models, setModels] = useState<Model[]>([]);
-  const [page, setPage] = useState(0);
-  const [more, setMore] = useState(false);
+  const [view, setView] = useState<
+    { kind: "feed"; entries: Tone[]; page: number; more: boolean } |
+    { kind: "tone"; tone: Tone; models: Model[]; more: boolean }
+  >({ kind: "feed", entries: [], page: 0, more: false });
+  const opened = view.kind === "tone" ? view.tone : null;
   const [busy, setBusy] = useState(true);
   const [status, setStatus] = useState("Loading…");
 
@@ -127,8 +203,9 @@ export function Catalog({ engine, slot, source, onClose }: {
   if (readVariants.current.version !== architecture) readVariants.current = { version: architecture, read: variantReader(architecture) };
 
   async function loadFeed(name: Feed, reset = true) {
-    let number = reset ? 0 : page;
-    const data = reset ? [] : [...entries];
+    const current = !reset && view.kind === "feed" ? view : null;
+    let number = current?.page ?? 0;
+    const data = [...(current?.entries ?? [])];
     let result;
     do {
       result = await service.feed(slot, name, ++number);
@@ -140,19 +217,14 @@ export function Catalog({ engine, slot, source, onClose }: {
         data.push(tone);
       }
     } while (!data.length && result.more);
-    setOpened(null);
-    setEntries([...data]);
-    setPage(number);
-    setMore(result.more);
+    setView({ kind: "feed", entries: data, page: number, more: result.more });
     setStatus(data.length ? "" : "No matching tones in this list. Search on TONE3000 for more.");
   }
 
   async function loadTone(tone: Tone, version = architecture, next = false) {
     const result = await variantReader(version)(tone, next);
     if (abort.current.signal.aborted) return;
-    setOpened(tone);
-    setModels(result.data);
-    setMore(result.more);
+    setView({ kind: "tone", tone, models: result.data, more: result.more });
     setStatus(result.data.length ? "" : "No matching variants in this tone.");
   }
 
@@ -164,7 +236,7 @@ export function Catalog({ engine, slot, source, onClose }: {
     finally { if (!abort.current.signal.aborted) setBusy(false); }
   }
 
-  async function showAccount(toneId?: string | number | null) {
+  async function showAccount(toneId: number | null = null) {
     let account = await service.session();
     while (account.busy && !abort.current.signal.aborted) {
       await wait(250);
@@ -179,7 +251,7 @@ export function Catalog({ engine, slot, source, onClose }: {
 
   useEffect(() => {
     dialog.current?.showModal();
-    void run(() => showAccount(source?.toneId));
+    void run(() => showAccount(source?.toneId ?? null));
     return () => abort.current.abort();
   }, []);
 
@@ -221,7 +293,9 @@ export function Catalog({ engine, slot, source, onClose }: {
           <span className="catalog-profile"><Picture url={user.avatar_url} className="catalog-avatar" />@{user.username}</span>
           <button type="button" disabled={busy} onClick={() => run(async () => {
             await service.signout();
-            setUser(null); setOpened(null); setStatus("");
+            setUser(null);
+            setView({ kind: "feed", entries: [], page: 0, more: false });
+            setStatus("");
             cached.current.clear();
           })}>Sign out</button>
         </div>
@@ -239,22 +313,22 @@ export function Catalog({ engine, slot, source, onClose }: {
           if (opened) void run(() => loadTone(opened, version));
         }}><option value="2">A2</option><option value="1">A1</option></select></label>}
       </div>
-      {opened ? <>
+      {view.kind === "tone" ? <>
         <div className="catalog-detail">
-          <Picture url={opened.images?.[0]} className="catalog-cover" />
-          <ToneInfo tone={opened}><h3>{opened.title}</h3>
-            {httpsUrl(opened.url) && <a href={httpsUrl(opened.url)} target="_blank" rel="noreferrer">View on TONE3000</a>}
+          <Picture url={view.tone.images?.[0]} className="catalog-cover" />
+          <ToneInfo tone={view.tone}><h3>{view.tone.title}</h3>
+            {httpsUrl(view.tone.url) && <a href={httpsUrl(view.tone.url)} target="_blank" rel="noreferrer">View on TONE3000</a>}
           </ToneInfo>
         </div>
-        {opened.description && <p className="catalog-description">{opened.description}</p>}
-        <ul className="catalog-list">{models.map(model =>
+        {view.tone.description && <p className="catalog-description">{view.tone.description}</p>}
+        <ul className="catalog-list">{view.models.map(model =>
           <li key={model.id} className="catalog-variant"><span>{model.name}</span>
-            <Choose label={model.name} busy={busy} action={close => useModel(opened, () => model, close)} />
+            <Choose label={model.name} busy={busy} action={close => useModel(view.tone, () => model, close)} />
           </li>)}</ul>
-      </> : <ul className="catalog-list">{entries.map(tone =>
+      </> : <ul className="catalog-list">{view.entries.map(tone =>
         <ToneRow key={`${tone.id}:${architecture}`} tone={tone} busy={busy} variants={readVariants.current.read}
           open={tone => run(() => loadTone(tone))} selectModel={useModel} />)}</ul>}
-      {more && <button type="button" disabled={busy} onClick={() =>
+      {view.more && <button type="button" disabled={busy} onClick={() =>
         run(() => opened ? loadTone(opened, architecture, true) : loadFeed(feed, false))}>Load more</button>}
     </>}
     <p id="catalog-status" role="status">{status}</p>

@@ -1,6 +1,7 @@
 export interface WorkletOptions {
   module: WebAssembly.Module;
   captures: (ArrayBuffer | null)[];
+  lite: boolean[];
   preset: number;
   ampMode: number;
   mix: number;
@@ -9,11 +10,11 @@ export interface WorkletOptions {
   mute: number;
 }
 
-interface Dsp {
+export interface Dsp {
   memory: WebAssembly.Memory;
   initialize(preset: number, trim: number, level: number, mute: number): void;
   capture_buffer(size: number): number;
-  load_capture(slot: number, ampMode: number, mix: number): number;
+  load_capture(slot: number, ampMode: number, mix: number, lite: number): number;
   build_graph(): number;
   input_buffer(): number;
   output_buffer(): number;
@@ -23,14 +24,6 @@ interface Dsp {
 }
 
 export const BLOCK = 128;
-export const BUFFERED_BLOCKS = 3;
-export const BLOCK_POOL_SIZE = BUFFERED_BLOCKS + 3;
-export const BLOCK_SEQUENCE_LIMIT = 1 << 20;
-
-export function isAudioBlock(value: unknown): value is Float32Array<ArrayBuffer> {
-  return value instanceof Float32Array &&
-    value.buffer instanceof ArrayBuffer && value.length === 3 * BLOCK + 5;
-}
 
 // Rust defines the numeric ABI. Check the exports before calling into the module.
 export function isDsp(exports: WebAssembly.Exports): exports is WebAssembly.Exports & Dsp {
@@ -47,6 +40,8 @@ export function isWorkletOptions(options: unknown): options is WorkletOptions {
     "module" in options && options.module instanceof WebAssembly.Module &&
     "captures" in options && Array.isArray(options.captures) &&
     options.captures.every((capture: unknown) => capture === null || capture instanceof ArrayBuffer) &&
+    "lite" in options && Array.isArray(options.lite) &&
+    options.lite.every((lite: unknown) => typeof lite === "boolean") &&
     "preset" in options && typeof options.preset === "number" &&
     "ampMode" in options && typeof options.ampMode === "number" &&
     "mix" in options && typeof options.mix === "number" &&
