@@ -150,6 +150,14 @@
               cp -- "$bundle/production.tar.gz" "$2"
             '';
           };
+          deploy-production = pkgs.writeShellApplication {
+            name = "deploy-toanwood-production";
+            runtimeInputs = [
+              self.packages.${system}.package-production
+              pkgs.coreutils pkgs.git pkgs.gnutar pkgs.gzip pkgs.openssh
+            ];
+            text = builtins.readFile ./deploy/publish.sh;
+          };
         });
 
       apps = forAllSystems (system: {
@@ -165,6 +173,10 @@
         package-production = {
           type = "app";
           program = "${self.packages.${system}.package-production}/bin/package-toanwood-production";
+        };
+        deploy-production = {
+          type = "app";
+          program = "${self.packages.${system}.deploy-production}/bin/deploy-toanwood-production";
         };
       });
     };

@@ -59,32 +59,7 @@ jobs:
           name: production
           path: ${{ runner.temp }}
       - uses: cachix/install-nix-action@d698718aa798980d17dd749f03beae0b51183399 # v31
-      - name: Package the site, Caddy, and starter tones
-        run: |
-          set -euo pipefail
-          site=$(mktemp -d "$RUNNER_TEMP/toanwood-site.XXXXXXXX")
-          mkdir -p -- "$site/downloads"
-          tar --no-overwrite-dir -xzf "$RUNNER_TEMP/production.tar.gz" -C "$site"
-          nix run .#package-production -- "$site" "$RUNNER_TEMP/toanwood-production.tar.gz"
-      - name: Activate the verified build
+      - name: Deploy to production
         env:
           TOANWOOD_DEPLOY_KEY: ${{ secrets.TOANWOOD_DEPLOY_KEY }}
-        run: |
-          set -euo pipefail
-          latest=$(git ls-remote https://github.com/contagnas/toanwood.git refs/heads/main | cut -f1)
-          [[ "$latest" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$latest" != "$GITHUB_SHA" ]]; then
-            echo 'A newer commit is on main. Skipping this build.'
-            exit 0
-          fi
-          : "${TOANWOOD_DEPLOY_KEY:?Configure the production environment secret TOANWOOD_DEPLOY_KEY}"
-          umask 077
-          key=$(mktemp "$RUNNER_TEMP/toanwood-deploy.XXXXXXXX")
-          known_hosts=$(mktemp "$RUNNER_TEMP/toanwood-host.XXXXXXXX")
-          trap 'rm -f "$key" "$known_hosts"' EXIT
-          printf '%s\n' "$TOANWOOD_DEPLOY_KEY" > "$key"
-          unset TOANWOOD_DEPLOY_KEY
-          printf '%s\n' 'toanwood.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4iK1llKdWxTBf2ITEIbpFWGFuULrM0A7NGJx6cZyAx' > "$known_hosts"
-          ssh -T -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$known_hosts" -o ConnectTimeout=15 \
-            toanwood-deploy@toanwood.com "deploy $GITHUB_SHA" < "$RUNNER_TEMP/toanwood-production.tar.gz"
+        run: nix run .#deploy-production -- "$RUNNER_TEMP/production.tar.gz" "$GITHUB_SHA"
