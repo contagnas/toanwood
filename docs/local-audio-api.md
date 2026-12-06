@@ -30,12 +30,13 @@ The public site uses [Caddy](../deploy/Caddyfile) on Contabo. It serves the
 automatically. Run `nix develop .#deploy` for the GitHub, Contabo, and Porkbun CLIs.
 The hosted OAuth callback is `https://toanwood.com/tone3000-callback.html`.
 
-Pushes to `main` run the tests, build the site and desktop installers, and deploy
-the verified output. The production environment allows deployments from `main`.
-It uses `TOANWOOD_DEPLOY_KEY`, a dedicated SSH key restricted to the release
-activation command. The server switches releases atomically and restores the
-previous release if its HTTPS check fails. The workflow can also be run manually
-from `main`.
+Pushes to `main` run the tests and build the site and desktop installers with
+Bazel. Nix then packages that output, the verified starter tones, a static Caddy
+executable and CA bundle, the Caddy configuration, and the service setup files.
+The production environment uses `TOANWOOD_DEPLOY_KEY` to send the bundle to
+Contabo and activate it. The host uses Ubuntu's systemd to run the services and
+keeps its Caddy certificate state across releases. Activation restores the
+previous release if its HTTPS check fails.
 
 Build the complete release locally with Bazel.
 
@@ -48,12 +49,20 @@ and its Linux installer script, Windows MSI, and universal macOS package.
 The release shell provides a pinned Apple SDK on Linux and
 macOS. Platform signing and notarization are separate distribution steps.
 
+On x86-64 Linux, assemble the deployment bundle after fetching the starter tones with
+`deploy/fetch-starters.sh`.
+
+```bash
+nix run .#package-production -- bazel-bin/production /path/to/starter-tones /tmp/toanwood-production.tar.gz
+```
+
 To provision or rotate the deployment key, run `deploy/bootstrap.sh` as root on
 the server with the CI public key file. Keep the other files from `deploy/`
-alongside the script. Store the matching private key in the GitHub production
-environment using `gh secret set TOANWOOD_DEPLOY_KEY --env production`. On an
-existing installation without release-managed starter tones, rerun bootstrap
-after the first deployment to switch Caddy to the Rust catalog service.
+alongside the script. They are also included under `runtime/` in the bundle.
+Store the matching private key in the GitHub production environment using
+`gh secret set TOANWOOD_DEPLOY_KEY --env production`. Bootstrap installs the
+systemd units once. Subsequent deploys reload Caddy when its configuration
+changes and restart it when its executable or CA bundle changes.
 
 ```bash
 TOANWOOD_ALLOWED_ORIGINS=https://preview.example.org nix run . -- serve

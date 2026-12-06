@@ -12,6 +12,7 @@ revision=${BASH_REMATCH[1]}
 exec 9>"$root/deploy.lock"
 flock 9
 previous=$(readlink -- "$root/current")
+previous_site=$(readlink -f -- "$root/current")
 stage=$(mktemp -d "$root/.incoming.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 archive="$stage/site.tar.gz"
@@ -23,9 +24,12 @@ total=0
 while read -r mode _owner size _date _time name; do
   [[ $size =~ ^[0-9]+$ && ${#size} -le 9 ]] || fail 'Invalid archive member size.'
   case "$name" in
-    ./|./downloads/|./starter-tones/) [[ $mode == d* ]] || fail 'Invalid archive directory.' ;;
+    ./|./downloads/|./starter-tones/|./runtime/) [[ $mode == d* ]] || fail 'Invalid archive directory.' ;;
     ./starter-tones/*)
       [[ $mode == -* && $name =~ ^\./starter-tones/[a-zA-Z0-9][a-zA-Z0-9._-]*\.(nam|wav)$ ]] || fail 'Invalid starter tone member.'
+      ;;
+    ./runtime/*)
+      [[ $mode == -* && $name =~ ^\./runtime/[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || fail 'Invalid runtime member.'
       ;;
     *)
       [[ $mode == -* && $name =~ ^\./(downloads/)?[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || fail 'Invalid archive member.'
@@ -35,11 +39,25 @@ while read -r mode _owner size _date _time name; do
   (( total <= 256 * 1024 * 1024 )) || fail 'Unpacked release is too large.'
 done < "$stage/members"
 
-mkdir -p -- "$stage/site/downloads" "$stage/site/starter-tones"
+mkdir -p -- "$stage/site/downloads" "$stage/site/starter-tones" "$stage/site/runtime"
 tar --extract --no-same-owner --no-same-permissions --no-overwrite-dir --file "$archive" -C "$stage/site"
-for file in index.html app.js style.css worklet.js browser_dsp.wasm install.sh downloads/index.html; do
+for file in index.html app.js style.css worklet.js browser_dsp.wasm install.sh downloads/index.html \
+  runtime/caddy runtime/Caddyfile runtime/ca-bundle.crt; do
   [[ -s "$stage/site/$file" ]] || fail "Release is missing $file."
 done
+runtime="$stage/site/runtime"
+XDG_DATA_HOME="$stage/caddy-data" XDG_CONFIG_HOME="$stage/caddy-config" \
+  "$runtime/caddy" validate --config "$runtime/Caddyfile" --adapter caddyfile
+
+caddy_action=restart
+if cmp -s -- "$previous_site/runtime/caddy" "$runtime/caddy" && \
+    cmp -s -- "$previous_site/runtime/ca-bundle.crt" "$runtime/ca-bundle.crt"; then
+  if cmp -s -- "$previous_site/runtime/Caddyfile" "$runtime/Caddyfile"; then
+    caddy_action=none
+  else
+    caddy_action=reload
+  fi
+fi
 
 tone_files="$root/../starter-tones/files"
 shopt -s nullglob
@@ -71,12 +89,17 @@ activate() {
 activate "releases/$revision"
 expected=$(sha256sum -- "$release/app.js" | cut -d ' ' -f1)
 restart_catalog() { sudo -n /usr/bin/systemctl restart toanwood-catalog.service; }
-if ! served=$(curl --fail --silent --show-error --max-time 15 \
+update_caddy() {
+  [[ $1 == none ]] || sudo -n /usr/bin/systemctl "$1" caddy.service
+}
+if ! update_caddy "$caddy_action" || ! restart_catalog \
+  || ! served=$(curl --fail --silent --show-error --max-time 15 \
   --resolve toanwood.com:443:127.0.0.1 https://toanwood.com/app.js | sha256sum | cut -d ' ' -f1) \
-  || [[ $served != "$expected" ]] || ! restart_catalog \
+  || [[ $served != "$expected" ]] \
   || ! curl --fail --silent --show-error --max-time 3 --retry 10 --retry-connrefused --retry-delay 1 \
-    http://127.0.0.1:44101/starter-tones/catalog.json > /dev/null; then
+    --resolve toanwood.com:443:127.0.0.1 https://toanwood.com/starter-tones/catalog.json > /dev/null; then
   activate "$previous"
+  update_caddy "$caddy_action" || true
   restart_catalog || true
   fail 'Production verification failed. Restored the previous release.'
 fi

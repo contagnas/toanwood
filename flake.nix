@@ -73,6 +73,14 @@
       packages = forAllSystems (system:
         let
           pkgs = pkgsFor system;
+          productionRecipe = pkgs.writeText "toanwood-production-recipe.nix" ''
+            { site, tones }:
+            import ${./deploy/production.nix} {
+              pkgs = import ${nixpkgs} { system = "${system}"; };
+              ops = ${./deploy};
+              inherit site tones;
+            }
+          '';
           linker = nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux
             "--run_under=${pkgs.stdenv.cc.bintools.dynamicLinker}";
         in {
@@ -118,6 +126,36 @@
               exec nix develop --command bazel build //:toanwood "$@"
             '';
           };
+        } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          package-production = pkgs.writeShellApplication {
+            name = "package-toanwood-production";
+            runtimeInputs = [ pkgs.nix pkgs.coreutils ];
+            text = ''
+              if [[ $# != 3 ]]; then
+                echo 'Usage: package-toanwood-production BAZEL_SITE STARTER_TONES OUTPUT_TARBALL' >&2
+                exit 2
+              fi
+              TOANWOOD_BUNDLE_SITE=$(realpath -e -- "$1")
+              TOANWOOD_BUNDLE_TONES=$(realpath -e -- "$2")
+              export TOANWOOD_BUNDLE_SITE TOANWOOD_BUNDLE_TONES
+              if [[ ! -d "$TOANWOOD_BUNDLE_SITE" || ! -d "$TOANWOOD_BUNDLE_TONES" ]]; then
+                echo 'The Bazel site and starter-tone inputs must be directories.' >&2
+                exit 2
+              fi
+              bundle=$(nix build --impure --no-link --print-out-paths --expr '
+                let
+                  source = var: name: builtins.path {
+                    path = builtins.toPath (builtins.getEnv var);
+                    inherit name;
+                  };
+                in import ${productionRecipe} {
+                  site = source "TOANWOOD_BUNDLE_SITE" "toanwood-bazel-site";
+                  tones = source "TOANWOOD_BUNDLE_TONES" "toanwood-starter-tones";
+                }
+              ')
+              cp -- "$bundle/production.tar.gz" "$3"
+            '';
+          };
         });
 
       apps = forAllSystems (system: {
@@ -128,6 +166,11 @@
         build = {
           type = "app";
           program = "${self.packages.${system}.build}/bin/build-toanwood";
+        };
+      } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        package-production = {
+          type = "app";
+          program = "${self.packages.${system}.package-production}/bin/package-toanwood-production";
         };
       });
     };
