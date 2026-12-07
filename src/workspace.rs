@@ -89,16 +89,15 @@ impl Workspace {
         self.saved = stamp;
     }
 
-    pub(super) fn update(&mut self, stamp: Stamp, library: &Arc<Library>, editing: bool) -> bool {
-        let completed = self
+    pub(super) fn update(&mut self, stamp: Stamp, library: &Arc<Library>) {
+        if self
             .pending
             .as_ref()
-            .is_some_and(|(_, worker)| worker.is_finished());
-        if completed {
+            .is_some_and(|(_, worker)| worker.is_finished())
+        {
             self.join();
         }
-        if !editing
-            && self.pending.is_none()
+        if self.pending.is_none()
             && stamp != self.attempted
             && let Some(path) = self.path.clone()
         {
@@ -113,9 +112,7 @@ impl Workspace {
                 Ok(worker) => self.pending = Some((stamp, worker)),
                 Err(error) => self.record(stamp, Err(error.into())),
             }
-            return true;
         }
-        completed || self.pending.is_some()
     }
 
     pub(super) fn finish(&mut self, stamp: Stamp, library: &Library) {

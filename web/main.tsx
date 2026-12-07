@@ -304,7 +304,7 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
       case "retry_storage":
         if (engine.kind === "browser") await engine.retryStorage();
         break;
-      case "levels": case "route": case "rig": case "graph": case "clear": case "copy": case "rename":
+      case "levels": case "route": case "rig": case "graph": case "copy": case "rename":
         await engine.control(action);
         break;
     }
@@ -335,9 +335,7 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
     <GraphEditor key={`${state.preset}:${state.scene}`} engine={engine} state={state} control={control} perform={perform}
       openCatalog={setCatalog} paletteOpen={paletteOpen} closePalette={() => setPaletteOpen(false)}
       trendingTones={trending.tones} trendingStatus={trending.error && <p className="stage-note" role="status">
-        {trending.error === "Unknown catalog method or path"
-          ? "Update ToanWood Local to load trending tones."
-          : "Could not load TONE3000 trending tones."}{" "}
+        Could not load TONE3000 trending tones.{" "}
         <button type="button" onClick={refreshTrending}>Retry</button>
       </p>}
       settings={audioOpen && <AudioSetup state={state} control={control} engine={engine} close={() => setAudioOpen(false)} />} />

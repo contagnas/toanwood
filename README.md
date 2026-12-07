@@ -43,8 +43,8 @@ Click or drag a capture from **NAM** in the sidebar, or choose **Import NAM**
 to add your own. Find cabinet and reverb captures under **IR** in the sidebar,
 or use **Import IR** to add a WAV. Only the selected variant downloads. Open
 **TONE3000** in the sidebar to browse NAM and IR captures together. Choose a
-variant and click **Demo** to hear it while keeping the catalog open, or **Select** to load it and close the
-catalog. Closing the catalog keeps your last demo in the rig. Use
+variant and click **Demo** to hear it while keeping the catalog open, or **Select**
+to load it and close the catalog. Closing the catalog keeps your last demo in the rig. Use
 **Search on TONE3000** to open the full picker.
 
 Both audio modes save graphs, captures, and audio settings automatically.
@@ -93,6 +93,7 @@ bazel run //:toanwood -- render --nam amp-head.nam --ir cabinet.wav \
 ```
 
 Use `--scene` to select a scene or `--archive` to load a ToanWood preset archive.
+Without a saved rig or explicit capture, ToanWood starts with Starter Overdrive.
 The demo and render commands write stereo 32-bit float WAVs at 48 kHz.
 
 ## Test and package

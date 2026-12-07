@@ -1,7 +1,7 @@
 use crate::{
     BLOCK, Result,
     effects::{Buffer, Effect, db, neural::NAM_RIG_BUDGET, time::DelayLine},
-    preset::{IrKind, Library, SignalGraph},
+    preset::{Library, SignalGraph},
 };
 use std::collections::HashMap;
 
@@ -21,7 +21,6 @@ pub struct Graph {
     input: usize,
     output: usize,
     mono_input: bool,
-    reverb: Option<usize>,
 }
 impl Graph {
     pub fn new(graph: &SignalGraph, library: &Library) -> Result<Self> {
@@ -49,7 +48,6 @@ impl Graph {
         if graph.nodes[input].kind != "input" || graph.nodes[output].kind != "output" {
             return Err("Invalid graph input or output".into());
         }
-        let reverb = ids.get(IrKind::Reverb.node_id()).copied();
         let mut routes = Vec::new();
         for (i, node) in graph.nodes.iter().enumerate() {
             let mut incoming = Vec::new();
@@ -160,15 +158,7 @@ impl Graph {
             input,
             output,
             mono_input,
-            reverb,
         })
-    }
-    pub fn set_reverb_mix(&mut self, mix: f32) {
-        if let Some(index) = self.reverb
-            && let Effect::Convolution(effect) = &mut self.stages[index].effect
-        {
-            effect.set_mix(mix);
-        }
     }
     pub fn process(&mut self, input: &Buffer, output: &mut Buffer) {
         let input = if self.mono_input {
@@ -220,7 +210,7 @@ mod tests {
     use super::*;
     #[test]
     fn starter_rigs_produce_usable_levels_without_allocating() {
-        let library = Library::factory().unwrap();
+        let library = Library::starter_workspace().unwrap();
         for preset in &library.presets {
             let mut graph = Graph::new(&preset.graph, &library).unwrap();
             let mut output = [[0.0; 2]; BLOCK];
@@ -248,19 +238,21 @@ mod tests {
 
     #[test]
     fn mono_input_shares_nams_until_the_signal_can_become_stereo() {
-        use crate::preset::{Edge, IrImport, IrKind, NamImport, NamKind, RigSlot};
+        use crate::preset::{CaptureImport, Edge, IrImport, IrKind, NamImport, Node};
         use std::io::Cursor;
 
-        let mut library = Library::factory().unwrap();
-        let preset = library.find("Clean").unwrap();
+        let mut library = Library::workspace();
+        let preset = 0;
         let weights = &include_bytes!("../tests/data/test-model.nam")[..];
-        for (slot, kind) in [
-            (RigSlot::Pedal, NamKind::Pedal),
-            (RigSlot::Amp, NamKind::Head),
-        ] {
-            let mut model = NamImport::read(slot.label(), String::new(), weights).unwrap();
-            model.kind = kind;
-            library.set_nam(preset, 0, slot, model).unwrap();
+        let nodes = ["pedal", "amp"].map(|id| Node::new(id, "nam", id, &[]));
+        library
+            .replace_graph(preset, 0, SignalGraph::chain(nodes))
+            .unwrap();
+        for id in ["pedal", "amp"] {
+            let model = NamImport::read(id, weights).unwrap();
+            library
+                .set_node_capture(preset, 0, id, CaptureImport::Nam(model), None, false)
+                .unwrap();
         }
         let mut wav = Cursor::new(Vec::new());
         {
@@ -278,16 +270,12 @@ mod tests {
         }
         let cabinet =
             IrImport::read("Stereo cab", IrKind::Cabinet, wav.get_ref().as_slice()).unwrap();
-        library.set_ir(preset, 0, cabinet).unwrap();
+        library.append_ir(preset, 0, cabinet).unwrap();
 
         let mut signal = library.graph(preset, 0).unwrap().clone();
         for panned in [false, true] {
             if panned {
-                let amp = signal
-                    .nodes
-                    .iter()
-                    .find(|node| node.rig_slot() == Some(RigSlot::Amp))
-                    .unwrap();
+                let amp = signal.nodes.iter().find(|node| node.id == "amp").unwrap();
                 for edge in signal.edges.iter_mut().filter(|edge| edge.to == amp.id) {
                     edge.to = "pan".into();
                 }
@@ -342,7 +330,7 @@ mod tests {
 
     #[test]
     fn cycles_are_rejected() {
-        let library = Library::factory().unwrap();
+        let library = Library::workspace();
         let mut graph = library.presets[0].graph.clone();
         graph.edges.push(crate::preset::Edge {
             from: "__output__".into(),
@@ -356,7 +344,7 @@ mod tests {
 
     #[test]
     fn parallel_routes_obey_gains_pan_and_disabled_nodes() {
-        let library = Library::factory().unwrap();
+        let library = Library::workspace();
         let graph: SignalGraph = serde_json::from_value(serde_json::json!({
             "nodes":[
                 {"id":"__output__","type":"output","params":{"gainDb":-6.0206}},

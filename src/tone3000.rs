@@ -17,9 +17,7 @@ use std::{
 };
 use toanwood::{
     Result,
-    preset::{
-        CaptureImport, CaptureSource, IrImport, IrKind, NamImport, NamKind, RigSlot, SourceModel,
-    },
+    preset::{CaptureImport, CaptureSource, IrImport, IrKind, NamImport, RigSlot, SourceModel},
 };
 use ureq::{Agent, Body, http::Response};
 use url::Url;
@@ -53,7 +51,7 @@ impl Architecture {
 
 fn catalog_gears(slot: RigSlot) -> &'static [&'static str] {
     match slot {
-        RigSlot::Pedal | RigSlot::Amp => &["amp", "amp-cab", "pedal"],
+        RigSlot::Nam => &["amp", "amp-cab", "pedal"],
         RigSlot::Cabinet => &["cab"],
         RigSlot::Reverb => &["space"],
     }
@@ -147,19 +145,6 @@ impl Tone {
         };
         self.format == catalog_format(slot)
             && (slot.ir().is_none() || catalog_gears(slot).contains(&gear))
-    }
-
-    pub fn gear_label(&self) -> &str {
-        match self.gear.as_str() {
-            "amp" => "Amp head",
-            "amp-cab" | "full-rig" => "Amp + cab",
-            "pedal" => "Pedal",
-            "cab" => "Cabinet",
-            "space" => "Reverb",
-            "outboard" => "Outboard",
-            "experimental" => "Experimental",
-            other => other,
-        }
     }
 }
 #[derive(Clone, Deserialize, Serialize)]
@@ -357,7 +342,9 @@ impl Client {
         };
         result.data.retain(|tone| match slot {
             Some(slot) => tone.fits(slot),
-            None => tone.format == "nam" || tone.fits(RigSlot::Cabinet) || tone.fits(RigSlot::Reverb),
+            None => {
+                tone.format == "nam" || tone.fits(RigSlot::Cabinet) || tone.fits(RigSlot::Reverb)
+            }
         });
         Ok(result)
     }
@@ -407,20 +394,7 @@ impl Client {
         if let Some(kind) = tone.ir_kind() {
             return Ok(CaptureImport::Ir(IrImport::read(&name, kind, body)?));
         }
-        let description = format!(
-            "{} · NAM by @{} · {}",
-            tone.gear_label(),
-            tone.user.username,
-            tone.license
-        );
-        let mut capture = NamImport::read(&name, description, body)?;
-        capture.kind = match tone.gear.as_str() {
-            "pedal" => NamKind::Pedal,
-            "amp" => NamKind::Head,
-            "amp-cab" | "full-rig" => NamKind::AmpAndCab,
-            _ => capture.kind,
-        };
-        Ok(CaptureImport::Nam(capture))
+        Ok(CaptureImport::Nam(NamImport::read(&name, body)?))
     }
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         read_json(self.authorized(&format!("{API}{path}"))?)
@@ -811,7 +785,7 @@ mod tests {
     fn select_flow_uses_pkce_and_handles_a_loopback_cancel() {
         let flow = BrowserFlow::begin(
             "t3k_pub_test",
-            BrowserPurpose::SelectTone(Some(RigSlot::Amp), Architecture::A1),
+            BrowserPurpose::SelectTone(Some(RigSlot::Nam), Architecture::A1),
         )
         .unwrap();
         let authorize = Url::parse(&flow.url).unwrap();

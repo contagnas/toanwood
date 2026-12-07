@@ -35,7 +35,7 @@ const HELP: &str = r#"ToanWood — guitar processor
   bazel run //:toanwood -- render --preset NAME --input dry.wav --output wet.wav
 
 Options:
-  --preset NAME            Preset name or ID (default: Clean)
+  --preset NAME            Rig name or ID (default: selected or first rig)
   --scene N                One-based scene number (default: 1)
   --archive PATH           Load an .toanwood.presets archive
   --nam PATH               Use a standalone .nam capture (48 kHz)
@@ -66,7 +66,6 @@ models work offline.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Command {
     Open,
-    Gui,
     Play,
     Serve,
     Launch,
@@ -94,7 +93,6 @@ impl Args {
         };
         let command = match command.as_deref().unwrap_or("open") {
             "open" => Command::Open,
-            "gui" => Command::Gui,
             "play" => Command::Play,
             "serve" => Command::Serve,
             START_URI if input.peek().is_none() => Command::Launch,
@@ -322,9 +320,13 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    let named_model = args.values.get("nam");
+    if named_model.is_some() && args.values.contains_key("preset") {
+        return Err("Choose either --nam or --preset".into());
+    }
     let use_workspace = matches!(
         args.command,
-        Command::Open | Command::Gui | Command::Play | Command::Serve | Command::Launch
+        Command::Open | Command::Play | Command::Serve | Command::Launch
     ) && !["archive", "nam", "ir", "reverb-ir"]
         .iter()
         .any(|flag| args.values.contains_key(*flag));
@@ -335,32 +337,20 @@ fn run() -> Result<()> {
         (None, None)
     };
     let (mut library, saved_state) = match saved {
-        Some((mut library, mut state)) => {
-            if let Some(selected) = library.remove_factory_defaults(state.preset) {
-                state.preset = selected;
-            } else {
-                state.preset = 0;
-                state.scene = 0;
-            }
-            (library, Some(state))
-        }
+        Some((library, state)) => (library, Some(state)),
         None => (
             match args.values.get("archive") {
                 Some(p) => Library::open(Path::new(p))?,
-                None if use_workspace && !args.values.contains_key("preset") => {
-                    Library::starter_workspace()?
-                }
-                None => Library::factory()?,
+                None => match named_model {
+                    Some(path) => Library::from_nam(NamImport::open(Path::new(path))?)?,
+                    None => Library::starter_workspace()?,
+                },
             },
             None,
         ),
     };
-    if args.values.contains_key("nam") && args.values.contains_key("preset") {
-        return Err("Choose either --nam or --preset".into());
-    }
-    let imported = args
-        .values
-        .get("nam")
+    let imported = named_model
+        .filter(|_| args.values.contains_key("archive"))
         .map(|path| library.add_nam(NamImport::open(Path::new(path))?))
         .transpose()?;
     if args.command == Command::List {
@@ -379,7 +369,7 @@ fn run() -> Result<()> {
     } else if let Some(state) = &saved_state {
         state.preset
     } else {
-        library.find("Clean").unwrap_or(0)
+        0
     };
     let scene = if args.values.contains_key("scene") {
         args.integer("scene", 1, 1, 64)? - 1
@@ -391,11 +381,11 @@ fn run() -> Result<()> {
     library.graph(selected, scene)?;
     for (flag, kind) in [("ir", IrKind::Cabinet), ("reverb-ir", IrKind::Reverb)] {
         if let Some(path) = args.values.get(flag) {
-            library.set_ir(selected, scene, IrImport::open(Path::new(path), kind)?)?;
+            library.append_ir(selected, scene, IrImport::open(Path::new(path), kind)?)?;
         }
     }
     match args.command {
-        Command::Open | Command::Gui | Command::Play | Command::Serve | Command::Launch => {
+        Command::Open | Command::Play | Command::Serve | Command::Launch => {
             let mut settings = settings::AudioSettings::load();
             let start = args.command == Command::Play || settings.has_saved_routing();
             let config = args.config(&settings.saved.config)?;
@@ -406,7 +396,7 @@ fn run() -> Result<()> {
             let port = args.integer("port", 44100, 1, 65535)? as u16;
             let options = server::Options {
                 port,
-                open_browser: matches!(args.command, Command::Open | Command::Gui | Command::Play),
+                open_browser: matches!(args.command, Command::Open | Command::Play),
                 reuse_existing: args.command == Command::Launch
                     || args.command == Command::Open && args.values.is_empty(),
                 start_audio: start,

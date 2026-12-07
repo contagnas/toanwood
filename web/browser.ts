@@ -134,13 +134,11 @@ const slimmableCapture = z.object({
   config: z.object({ submodels: z.array(z.unknown()).check(z.minLength(2)) }),
 });
 
-async function detectNamSize(capture: BrowserCapture | null): Promise<BrowserCapture | null> {
-  if (!capture || capture.size !== undefined) return capture;
+async function detectNamSize(capture: BrowserCapture): Promise<BrowserCapture> {
+  if (capture.size !== undefined) return capture;
   try {
-    if (capture.file.size <= 32 * 1024 * 1024) {
-      const data: unknown = JSON.parse(await capture.file.text());
-      if (slimmableCapture.safeParse(data).success) return { ...capture, size: "full" };
-    }
+    const data: unknown = JSON.parse(await capture.file.text());
+    if (slimmableCapture.safeParse(data).success) return { ...capture, size: "full" };
   } catch {
     // The DSP worker reports malformed capture files when it loads them.
   }
@@ -495,8 +493,8 @@ export function createBrowserEngine(
     if (target.preset !== workspace.preset || target.scene !== 0) throw new Error("The selected rig changed.");
   }
 
-  function capture(slot: Slot, target: Target & { graph?: CaptureDestination["graph"] }, included: BrowserCapture | null, signal?: AbortSignal, keepSettings = false) {
-    if (included && (included.file.size === 0 || included.file.size > 32 * 1024 * 1024)) {
+  function capture(slot: Slot, target: CaptureDestination, included: BrowserCapture, signal?: AbortSignal, keepSettings = false) {
+    if (included.file.size === 0 || included.file.size > 32 * 1024 * 1024) {
       throw new Error("Choose a capture between 1 byte and 32 MiB.");
     }
     return edit(async () => {
@@ -509,10 +507,9 @@ export function createBrowserEngine(
       const kept = new Set(destination.nodes.map(node => node.id));
       const captures = Object.fromEntries(Object.entries(rig.captures).filter(([id]) => kept.has(id)));
       const model = slot < 2 ? await detectNamSize(included) : included;
-      if (model) captures[node.id] = model;
-      else delete captures[node.id];
+      captures[node.id] = model;
       const params = { ...node.params };
-      if (!keepSettings || !model?.size) delete params.namSize;
+      if (!keepSettings || !model.size) delete params.namSize;
       const graph = { ...destination, nodes: destination.nodes.map(n => n.id === node.id ? { ...n, params } : n) };
       await changeRig({ ...rig, captures, graph }, true, signal);
     });
@@ -605,7 +602,6 @@ export function createBrowserEngine(
           if (changed) rigGeneration++;
           return changeRig({ ...rig, graph: action.graph, captures }, changed);
         }); break;
-        case "clear": await capture(action.slot, action, null); break;
       }
     },
     retryStorage() {

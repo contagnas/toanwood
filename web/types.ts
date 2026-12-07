@@ -176,7 +176,6 @@ export type SharedControl =
   | { action: "route"; config: AudioConfig }
   | ({ action: "rig" } & Target)
   | (Target & { action: "graph"; graph: EffectGraph })
-  | (Target & { action: "clear"; slot: Slot })
   | { action: "copy"; preset: number }
   | { action: "rename"; preset: number; name: string };
 

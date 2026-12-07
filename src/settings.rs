@@ -8,7 +8,6 @@ use std::{
 use toanwood::{Result, audio::Config};
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(default)]
 pub struct AudioPreferences {
     pub config: Config,
     pub input_db: f32,
@@ -45,9 +44,9 @@ impl AudioSettings {
         let mut has_saved_routing = false;
         if let Some(path) = &path {
             match read(path) {
-                Ok(Some((preferences, has_routing))) => {
+                Ok(Some(preferences)) => {
                     saved = preferences;
-                    has_saved_routing = has_routing;
+                    has_saved_routing = true;
                 }
                 Ok(None) => {}
                 Err(err) => error = Some(format!("Could not read audio settings: {err}")),
@@ -125,13 +124,9 @@ impl AudioSettings {
     }
 }
 
-fn read(path: &Path) -> Result<Option<(AudioPreferences, bool)>> {
+fn read(path: &Path) -> Result<Option<AudioPreferences>> {
     match fs::read(path) {
-        Ok(bytes) => {
-            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-            let has_routing = value.get("config").is_some();
-            Ok(Some((serde_json::from_value(value)?, has_routing)))
-        }
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
@@ -219,15 +214,17 @@ mod tests {
         overridden.channel = 1;
         reopened.begin(&overridden, -2.0, -12.0);
         reopened.remember(&overridden, -2.0, -9.0, false);
-        let (saved, _) = read(&path).unwrap().unwrap();
+        let saved = read(&path).unwrap().unwrap();
         assert!(saved.config == base);
         assert_eq!(saved.input_db, 0.0);
         assert_eq!(saved.output_db, -9.0);
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
 
-        fs::write(&path, br#"{"output_db": -9}"#).unwrap();
-        assert!(!AudioSettings::open(Some(path.clone())).has_saved_routing());
-        fs::write(&path, br#"{"config": {"input_channels": 0}}"#).unwrap();
+        fs::write(
+            &path,
+            br#"{"config": {"input_channels": 0}, "input_db": 0, "output_db": -12}"#,
+        )
+        .unwrap();
         let invalid = AudioSettings::open(Some(path.clone()));
         assert!(invalid.error.is_some());
         assert!(!invalid.has_saved_routing());

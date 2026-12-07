@@ -759,9 +759,9 @@ impl Playback {
     }
 }
 
-enum GraphUpdate {
-    Replace(Graph, mpsc::SyncSender<Graph>),
-    ReverbMix(f32, mpsc::SyncSender<()>),
+struct GraphUpdate {
+    graph: Graph,
+    retired: mpsc::SyncSender<Graph>,
 }
 
 #[cfg(target_os = "linux")]
@@ -802,20 +802,12 @@ impl DspWorker {
                 }
                 let _guard = StopOnDrop(Arc::clone(&processor.meters));
                 while !processor.meters.stopped.load(Ordering::Relaxed) {
-                    if let Ok(update) = pending.try_recv() {
-                        match update {
-                            GraphUpdate::Replace(graph, retired) => {
-                                if processor.transition.is_none() {
-                                    processor.transition = Some(processor.last_output);
-                                }
-                                let old = std::mem::replace(&mut processor.graph, graph);
-                                let _ = retired.send(old);
-                            }
-                            GraphUpdate::ReverbMix(mix, applied) => {
-                                processor.graph.set_reverb_mix(mix);
-                                let _ = applied.send(());
-                            }
+                    if let Ok(GraphUpdate { graph, retired }) = pending.try_recv() {
+                        if processor.transition.is_none() {
+                            processor.transition = Some(processor.last_output);
                         }
+                        let old = std::mem::replace(&mut processor.graph, graph);
+                        let _ = retired.send(old);
                     }
                     // unpark's token survives a notification just before park,
                     // so checking the queues and then parking cannot lose a wake.
@@ -1067,20 +1059,12 @@ impl Player {
         self.worker
             .as_ref()
             .ok_or("Audio DSP worker stopped")?
-            .update(GraphUpdate::Replace(graph, retired))?;
+            .update(GraphUpdate { graph, retired })?;
         // Retire the old graph on the control thread.
         drop(old.recv().map_err(|_| "Audio DSP worker stopped")?);
         Ok(())
     }
 
-    pub fn set_reverb_mix(&self, mix: f32) -> Result<()> {
-        let (applied, ack) = mpsc::sync_channel(1);
-        self.worker
-            .as_ref()
-            .ok_or("Audio DSP worker stopped")?
-            .update(GraphUpdate::ReverbMix(mix, applied))?;
-        ack.recv().map_err(|_| "Audio DSP worker stopped".into())
-    }
     pub fn stop(&mut self) -> Result<()> {
         self.meters.stopped.store(true, Ordering::Relaxed);
         self.streams.take(); // Drop joins the backend callbacks before freeing their DSP state.
@@ -1110,7 +1094,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn adapter(extra_frames: usize) -> (Capture, Processor, Playback) {
-        let library = Library::factory().unwrap();
+        let library = Library::workspace();
         let node = |id: &str, kind: &str| Node {
             id: id.into(),
             kind: kind.into(),

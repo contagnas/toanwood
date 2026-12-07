@@ -27,13 +27,10 @@ impl DelayLine {
 
 pub enum DelayKind {
     Digital,
-    Doubler,
     Chorus,
-    Flanger,
 }
 pub struct Delay {
     lines: [DelayLine; 2],
-    kind: DelayKind,
     delay: f32,
     depth: f32,
     rate: f32,
@@ -46,29 +43,15 @@ pub struct Delay {
 }
 impl Delay {
     pub fn new(node: &Node, kind: DelayKind) -> Self {
-        let modulated = matches!(kind, DelayKind::Chorus | DelayKind::Flanger);
-        let delay_ms = match kind {
-            DelayKind::Digital => {
-                let time = node.p("timeMs", node.p("time", 300.0));
-                if node.p("syncMode", 0.0) > 0.5 {
-                    500.0 * 4.0 / node.p("syncDivision", 4.0).max(0.25)
-                } else {
-                    time
-                }
-            }
-            DelayKind::Doubler => node.p("time", 6.0),
-            _ => node.p("delay", 15.0),
+        let (delay_ms, depth) = match kind {
+            DelayKind::Digital => (node.p("timeMs", 300.0), node.p("modDepth", 0.0)),
+            DelayKind::Chorus => (node.p("delay", 15.0), node.p("depth", 2.0)),
         };
         Self {
             lines: std::array::from_fn(|_| DelayLine::new(SAMPLE_RATE as usize * 4)),
-            kind,
             delay: delay_ms.clamp(0.02, 3900.0) * 48.0,
-            depth: if modulated {
-                node.p("depth", 2.0) * 48.0
-            } else {
-                node.p("modDepth", 0.0) * 48.0
-            },
-            rate: node.p("rate", node.p("modRate", 0.5)).clamp(0.01, 20.0),
+            depth: depth * 48.0,
+            rate: node.p("rate", 0.5).clamp(0.01, 20.0),
             phase: 0.0,
             feedback: node.p("feedback", 0.0).clamp(-0.95, 0.95),
             mix: node.p("mix", 0.3).clamp(0.0, 1.0),
@@ -91,10 +74,7 @@ impl Delay {
                 .push(input[ch] + wet[if self.ping_pong { 1 - ch } else { ch }] * self.feedback);
         }
         self.phase = (self.phase + TAU * self.rate / SAMPLE_RATE as f32) % TAU;
-        match self.kind {
-            DelayKind::Doubler => [input[0] + wet[0] * self.mix, input[1] - wet[1] * self.mix],
-            _ => std::array::from_fn(|ch| input[ch] * (1.0 - self.mix) + wet[ch] * self.mix),
-        }
+        std::array::from_fn(|ch| input[ch] * (1.0 - self.mix) + wet[ch] * self.mix)
     }
 }
 

@@ -68,13 +68,8 @@ fn live_input_search_measures_and_cancels_without_output() {
 
 #[test]
 fn live_capture_and_playback_start_process_and_stop() {
-    let library = Library::factory().unwrap();
-    let preset = &library.presets[library.find("Crunch").unwrap()];
-    let signal = preset
-        .scenes
-        .first()
-        .map(|s| &s.graph)
-        .unwrap_or(&preset.graph);
+    let library = Library::starter_workspace().unwrap();
+    let signal = library.graph(0, 0).unwrap();
     let graph = Graph::new(signal, &library).unwrap();
     let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
     let config = Config {

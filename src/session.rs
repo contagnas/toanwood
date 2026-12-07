@@ -27,17 +27,12 @@ enum Command {
         config: Config,
         library: Arc<Library>,
     },
-    ReverbMix {
-        mix: f32,
-        revision: u64,
-    },
     Stop,
     Shutdown,
 }
 enum Event {
     Started(Active),
     Canceled,
-    ReverbMix(u64),
     Stopped(Option<String>),
     Failed {
         error: String,
@@ -56,17 +51,6 @@ struct RunningRoute {
     player: Player,
     active: Active,
     library: Arc<Library>,
-    live_mix: Option<f32>,
-}
-
-impl RunningRoute {
-    fn reopen_graph(&self) -> Result<Graph> {
-        let mut graph = build_graph(&self.library, self.active.preset, self.active.scene)?;
-        if let Some(mix) = self.live_mix {
-            graph.set_reverb_mix(mix);
-        }
-        Ok(graph)
-    }
 }
 
 fn build_graph(library: &Library, preset: usize, scene: usize) -> Result<Graph> {
@@ -89,7 +73,12 @@ fn start_route(
         Err(error) if device_busy(error.as_ref()) && running.is_some() => {
             // Prepare both graphs while the occupied route is still audible.
             let graph = rebuild()?;
-            let rollback = running.as_ref().unwrap().reopen_graph()?;
+            let previous = running.as_ref().unwrap();
+            let rollback = build_graph(
+                &previous.library,
+                previous.active.preset,
+                previous.active.scene,
+            )?;
             if !requested.load(Ordering::Relaxed) {
                 return Ok(None);
             }
@@ -97,7 +86,6 @@ fn start_route(
                 mut player,
                 mut active,
                 library,
-                live_mix,
             } = running.take().unwrap();
             let _ = player.stop();
             match open(config, graph) {
@@ -109,7 +97,6 @@ fn start_route(
                             player,
                             active,
                             library,
-                            live_mix,
                         });
                         Err(format!("{reopen_error}; restored the previous audio route").into())
                     }
@@ -127,7 +114,6 @@ fn start_route(
 #[derive(Clone, Copy)]
 enum Pending {
     Start,
-    Mix(u64),
     Stop,
 }
 
@@ -181,7 +167,6 @@ impl Session {
                                                 return Ok(false);
                                             }
                                             current.player.replace_graph(graph)?;
-                                            current.live_mix = None;
                                         }
                                         if !requested.load(Ordering::Relaxed) {
                                             return Ok(false);
@@ -219,7 +204,6 @@ impl Session {
                                             player,
                                             active,
                                             library,
-                                            live_mix: None,
                                         });
                                     }
                                     Ok(true)
@@ -232,23 +216,6 @@ impl Session {
                                     Err(error) => Event::Failed {
                                         error: error.to_string(),
                                         active,
-                                    },
-                                }
-                            }
-                            Command::ReverbMix { mix, revision } => {
-                                let result: Result<()> = (|| {
-                                    let current =
-                                        running.as_mut().ok_or("Audio is no longer running")?;
-                                    current.player.set_reverb_mix(mix)?;
-                                    current.live_mix = Some(mix);
-                                    current.active.revision = revision;
-                                    Ok(())
-                                })();
-                                match result {
-                                    Ok(()) => Event::ReverbMix(revision),
-                                    Err(error) => Event::Failed {
-                                        error: format!("{error}"),
-                                        active: running.as_ref().map(|route| route.active.clone()),
                                     },
                                 }
                             }
@@ -285,28 +252,6 @@ impl Session {
     }
     fn stopping(&self) -> bool {
         matches!(self.pending.back(), Some(Pending::Stop))
-    }
-    pub fn can_update_mix(
-        &self,
-        preset: usize,
-        scene: usize,
-        config: &Config,
-        revision: u64,
-    ) -> bool {
-        !self.stopping()
-            && self.active.as_ref().is_some_and(|active| {
-                (active.preset, active.scene) == (preset, scene)
-                    && active.config == *config
-                    && match self.pending.back() {
-                        Some(Pending::Mix(pending)) => *pending == revision,
-                        None => active.revision == revision,
-                        _ => false,
-                    }
-            })
-    }
-
-    pub fn set_reverb_mix(&mut self, mix: f32, revision: u64) {
-        self.send(Command::ReverbMix { mix, revision });
     }
     pub fn start(&mut self, preset: usize, scene: usize, config: Config) {
         if self.busy() {
@@ -359,7 +304,6 @@ impl Session {
     fn send(&mut self, command: Command) {
         let pending = match command {
             Command::Start { .. } => Pending::Start,
-            Command::ReverbMix { revision, .. } => Pending::Mix(revision),
             Command::Stop => Pending::Stop,
             Command::Shutdown => unreachable!("shutdown is handled separately"),
         };
@@ -387,11 +331,6 @@ impl Session {
             match event {
                 Event::Started(active) => self.active = Some(active),
                 Event::Canceled => {}
-                Event::ReverbMix(revision) => {
-                    if let Some(active) = &mut self.active {
-                        active.revision = revision;
-                    }
-                }
                 Event::Stopped(error) => {
                     self.active = None;
                     if error.is_some() {
@@ -425,7 +364,7 @@ mod tests {
     use super::*;
     #[test]
     fn invalid_settings_never_reach_audio() {
-        let mut s = Session::new(Library::factory().unwrap(), 0.0, -12.0).unwrap();
+        let mut s = Session::new(Library::workspace(), 0.0, -12.0).unwrap();
         for config in [
             Config {
                 channel: 2,
@@ -458,7 +397,7 @@ mod tests {
             assert!(s.error.is_some());
             assert!(!s.busy());
         }
-        assert_eq!(s.library.presets.len(), 4);
+        assert_eq!(s.library.presets.len(), 1);
     }
     fn wait_idle(s: &mut Session) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -470,7 +409,7 @@ mod tests {
     }
     #[test]
     fn device_failure_is_reported_and_stop_remains_usable() {
-        let mut s = Session::new(Library::factory().unwrap(), 0.0, -12.0).unwrap();
+        let mut s = Session::new(Library::workspace(), 0.0, -12.0).unwrap();
         s.start(
             0,
             0,
@@ -489,7 +428,7 @@ mod tests {
     }
     #[test]
     fn stop_drains_an_inflight_start() {
-        let mut s = Session::new(Library::factory().unwrap(), 0.0, -12.0).unwrap();
+        let mut s = Session::new(Library::workspace(), 0.0, -12.0).unwrap();
         s.start(
             2,
             0,
@@ -506,7 +445,7 @@ mod tests {
 
     #[test]
     fn shutdown_does_not_wait_indefinitely_for_the_audio_backend() {
-        let mut session = Session::new(Library::factory().unwrap(), 0.0, -12.0).unwrap();
+        let mut session = Session::new(Library::workspace(), 0.0, -12.0).unwrap();
         assert!(session.shutdown());
 
         let (release, blocked_driver) = mpsc::channel();

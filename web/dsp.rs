@@ -32,15 +32,11 @@ impl Engine {
         let capture = if let Some(kind) = slot.ir() {
             CaptureImport::Ir(IrImport::read(&node.label, kind, data.as_slice())?)
         } else {
-            CaptureImport::Nam(NamImport::read(
-                &node.label,
-                String::new(),
-                data.as_slice(),
-            )?)
+            CaptureImport::Nam(NamImport::read(&node.label, data.as_slice())?)
         };
         let target = node.id.clone();
         self.library
-            .set_node_capture(0, 0, &target, Some(capture), None, true)
+            .set_node_capture(0, 0, &target, capture, None, true)
     }
 
     fn process(&mut self, input_db: f32, output_db: f32, muted: bool) {

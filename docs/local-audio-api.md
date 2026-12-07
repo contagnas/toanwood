@@ -112,12 +112,12 @@ include an `error` string. Poll `/state` for playback and diagnostics updates.
 
 Control actions use an `action` field. They include `play`, `stop`, `route`
 with a `config` object, `levels` with `input_db`, `output_db` and `muted`,
-`rig` with `preset` and `scene`, `copy`, `rename`, `graph`, `clear`,
+`rig` with `preset` and `scene`, `copy`, `rename`, `graph`,
 `analysis`, `scan`, and `cancel_scan`. Use `graph` with `preset`, `scene`,
 and a `graph` object containing `nodes` and `edges`. Graphs are directed and
 acyclic with fixed `__input__` and `__output__` IDs. Each node can include an
 `{x, y}` position. Changes to positions alone keep the playing graph intact.
-Use `node` with `clear`, imports, and catalog operations to target an effect
+Use `node` with imports and catalog operations to target an effect
 instance. Use `slot=1` for NAM, `slot=2` for a cabinet IR, or `slot=3` for
 a reverb IR. To create a node and load its capture in one operation, prefix
 the raw capture with the graph JSON and supply its byte count as `graph_bytes`.

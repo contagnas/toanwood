@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     BLOCK, Result, SAMPLE_RATE,
-    preset::{Library, NamKind, NamSize, Node},
+    preset::{Library, NamSize, Node},
 };
 use nam_rs::{GatingMode, Model, ModelConfig, NamModel};
 
@@ -47,25 +47,8 @@ impl PreparedNam {
         Ok(())
     }
 
-    pub(crate) fn validate_import(&self) -> Result<NamKind> {
-        build_model(&self.file, false, NamSize::Full)?;
-        let metadata = self.file.metadata_typed();
-        let gear = metadata
-            .gear_type
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-            .replace('-', "_");
-        Ok(if gear == "pedal" {
-            NamKind::Pedal
-        } else if !matches!(gear.as_str(), "cab" | "ir") && metadata.includes_cab() == Some(true) {
-            NamKind::AmpAndCab
-        } else if matches!(gear.as_str(), "amp" | "preamp" | "pedal_amp") {
-            NamKind::Head
-        } else {
-            NamKind::Unknown
-        })
+    pub(crate) fn validate_import(&self) -> Result<()> {
+        build_model(&self.file, false, NamSize::Full).map(drop)
     }
 }
 
@@ -289,11 +272,6 @@ pub struct Neural {
     mix: f32,
 }
 impl Neural {
-    pub fn new(node: &Node, library: &Library) -> Result<Self> {
-        let mut remaining = NAM_RIG_BUDGET;
-        Self::with_input(node, library, false, &mut remaining)
-    }
-
     pub(super) fn with_input(
         node: &Node,
         library: &Library,
@@ -385,15 +363,18 @@ mod tests {
         assert_eq!(full.as_slimmable().unwrap().active_index(), 1);
         assert_eq!(lite.as_slimmable().unwrap().active_index(), 0);
 
-        let mut library = Library::factory().unwrap();
-        let imported =
-            crate::preset::NamImport::read("Slimmable", String::new(), bytes.as_slice()).unwrap();
-        let preset = library.add_nam(imported).unwrap();
-        let slot = crate::preset::RigSlot::Amp;
-        assert_eq!(library.nam_size(preset, 0, slot), Some(NamSize::Full));
-        library
-            .set_nam_size(preset, 0, slot, NamSize::Lite)
+        let imported = crate::preset::NamImport::read("Slimmable", bytes.as_slice()).unwrap();
+        let mut library = Library::from_nam(imported).unwrap();
+        let preset = 0;
+        let mut graph = library.graph(preset, 0).unwrap().clone();
+        let node = graph
+            .nodes
+            .iter_mut()
+            .find(|node| node.kind == "nam")
             .unwrap();
+        assert_eq!(library.node_capture(node).unwrap().0, Some(NamSize::Full));
+        node.params.insert("namSize".into(), 0.0);
+        library.replace_graph(preset, 0, graph).unwrap();
         let graph = library.graph(preset, 0).unwrap();
         let graph: crate::preset::SignalGraph =
             serde_json::from_slice(&serde_json::to_vec(graph).unwrap()).unwrap();

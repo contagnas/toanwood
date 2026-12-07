@@ -66,7 +66,7 @@ APP_SRCS = [
     "src/tone3000.rs",
     "src/workspace.rs",
 ]
-APP_DATA = ["//web:shared_dist", "src/server/pair.html", "tests/data/test-model.nam", "tests/data/native-state.json"] + WINDOWS_TOOLS
+APP_DATA = ["//web:shared_dist", "src/server/pair.html", "tests/data/native-state.json"] + WINDOWS_TOOLS
 APP_ENV = {"TOANWOOD_WEB_ROOT": "$(execpath //web:shared_dist)"}
 APP_DEPS = [
     ":engine",

@@ -158,9 +158,9 @@ function state(channel = 0, muted = false, scanStatus: string | null = null) {
   return {
     config: { ...config, channel }, backend: "default", requested: true, busy: false, playing: true,
     error: null, storage_error: null, input_db: 0, output_db: -12, muted, preset: 0, scene: 0,
-    rigs: [{ name: "Rig 1", scenes: [] }], captures: [null, null, null, null], standard_chain: true,
+    rigs: [{ name: "Rig 1", scenes: [] }],
     graph: directGraph(), graph_captures: {},
-    amp_kind: null, stock_amp: null, stock_room: false, reverb_mix: null, meters: null, active_config: null,
+    meters: null, active_config: null,
     active_rig: { preset: 0, scene: 0, revision: 1 }, rig_revision: 1,
     analysis: { enabled: false, reference: 440, chord: null, pitch: null },
     scan: { running: false, reports: [], status: scanStatus },

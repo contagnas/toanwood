@@ -1,7 +1,6 @@
 pub mod convolution;
 pub mod filter;
 pub mod neural;
-pub mod pitch;
 pub mod time;
 
 use crate::{
@@ -26,16 +25,8 @@ pub enum Effect {
     Delay(Box<time::Delay>),
     Reverb(Box<time::Reverb>),
     Phaser(Box<time::Phaser>),
-    Pitch(Box<pitch::Pitch>),
-    Arpeggiator(Box<pitch::Arpeggiator>),
-    Synth(Box<pitch::Synth>),
 }
 impl Effect {
-    pub fn new(n: &Node, library: &Library) -> Result<Self> {
-        let mut budget = neural::NAM_RIG_BUDGET;
-        Self::with_input(n, library, false, &mut budget)
-    }
-
     pub(crate) fn with_input(
         n: &Node,
         library: &Library,
@@ -47,7 +38,7 @@ impl Effect {
         }
         let kind = n.kind.as_str();
         Ok(match kind {
-            "input" | "output" | "gain" => Self::Gain(db(n.p("gainDb", n.p("gain", 0.0)))),
+            "input" | "output" | "gain" => Self::Gain(db(n.p("gainDb", 0.0))),
             "splitter" | "mixer" => Self::Gain(1.0),
             "nam" => Self::Neural(Box::new(neural::Neural::with_input(
                 n, library, mono, nam_budget,
@@ -77,22 +68,13 @@ impl Effect {
                 ),
                 Biquad::shelf(n.p("highFreq", 4000.0), n.p("highGain", 0.0), true),
             ]),
-            "dynamics_gate" | "compressor_opto" | "compressor_vca" => {
+            "dynamics_gate" | "compressor_vca" => {
                 Self::Dynamics(Box::new(Dynamics::new(n, kind == "dynamics_gate")))
             }
-            "delay_doubler" => Self::Delay(Box::new(time::Delay::new(n, time::DelayKind::Doubler))),
             "delay_digital" => Self::Delay(Box::new(time::Delay::new(n, time::DelayKind::Digital))),
             "chorus" => Self::Delay(Box::new(time::Delay::new(n, time::DelayKind::Chorus))),
-            "flanger" => Self::Delay(Box::new(time::Delay::new(n, time::DelayKind::Flanger))),
-            "reverb_room" | "reverb_spring" | "reverb_ambient" => {
-                Self::Reverb(Box::new(time::Reverb::new(n)))
-            }
+            "reverb_room" => Self::Reverb(Box::new(time::Reverb::new(n))),
             "phaser" => Self::Phaser(Box::new(time::Phaser::new(n))),
-            "transpose" | "transpose_stft" | "octave" => {
-                Self::Pitch(Box::new(pitch::Pitch::new(n, kind == "octave")))
-            }
-            "arp_auto" => Self::Arpeggiator(Box::new(pitch::Arpeggiator::new(n))),
-            "synth_saw" => Self::Synth(Box::new(pitch::Synth::new(n))),
             _ => {
                 return Err(format!("unsupported enabled effect: {} ({})", n.label, n.kind).into());
             }
@@ -133,9 +115,6 @@ impl Effect {
                         Self::Delay(e) => e.tick(*frame),
                         Self::Reverb(e) => e.tick(*frame),
                         Self::Phaser(e) => e.tick(*frame),
-                        Self::Pitch(e) => e.tick(*frame),
-                        Self::Arpeggiator(e) => e.tick(*frame),
-                        Self::Synth(e) => e.tick(*frame),
                         _ => unreachable!(),
                     };
                 }
@@ -147,7 +126,6 @@ impl Effect {
 pub struct IrEffect {
     convolvers: [Convolver; 2],
     mix: f32,
-    target_mix: f32,
     gain: f32,
 }
 impl IrEffect {
@@ -158,26 +136,17 @@ impl IrEffect {
         Ok(Self {
             convolvers: [Convolver::new(&ir[0]), Convolver::new(&ir[1])],
             mix,
-            target_mix: mix,
             gain: db(n.p("gainDb", 0.0)),
         })
     }
 
-    pub(crate) fn set_mix(&mut self, mix: f32) {
-        self.target_mix = mix.clamp(0.0, 1.0);
-    }
-
     fn process(&mut self, buffer: &mut Buffer) {
-        let mixes: [f32; BLOCK] = std::array::from_fn(|_| {
-            self.mix += (self.target_mix - self.mix) * 0.005;
-            self.mix
-        });
         for ch in 0..2 {
             let input = std::array::from_fn(|i| buffer[i][ch]);
             let mut wet = [0.0; BLOCK];
             self.convolvers[ch].process(&input, &mut wet);
             for (i, frame) in buffer.iter_mut().enumerate() {
-                frame[ch] = input[i] * (1.0 - mixes[i]) + wet[i] * mixes[i] * self.gain;
+                frame[ch] = input[i] * (1.0 - self.mix) + wet[i] * self.mix * self.gain;
             }
         }
     }

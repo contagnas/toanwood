@@ -37,8 +37,8 @@ const CAPTURE_LIMIT: usize = 32 * 1024 * 1024;
 const JSON_LIMIT: usize = 256 * 1024;
 const POLL: Duration = Duration::from_millis(40);
 const SLOTS: [RigSlot; 4] = [
-    RigSlot::Amp,
-    RigSlot::Amp,
+    RigSlot::Nam,
+    RigSlot::Nam,
     RigSlot::Cabinet,
     RigSlot::Reverb,
 ];
@@ -122,15 +122,6 @@ enum Action {
         scene: usize,
         graph: SignalGraph,
     },
-    Clear {
-        #[serde(flatten)]
-        target: Target,
-    },
-    ReverbMix {
-        preset: usize,
-        scene: usize,
-        mix: f32,
-    },
     Analysis {
         enabled: bool,
         reference: f32,
@@ -161,7 +152,7 @@ impl Native {
             }
         }
         if let Some(workspace) = &mut setup.workspace {
-            workspace.update(stamp, &setup.session.library, false);
+            workspace.update(stamp, &setup.session.library);
         }
         let mut finished = false;
         if let Some(search) = &self.search {
@@ -197,7 +188,7 @@ impl Native {
     fn edit_graph_capture(
         &mut self,
         target: Target,
-        capture: Option<CaptureImport>,
+        capture: CaptureImport,
         source: Option<CaptureSource>,
         expected: Option<u64>,
     ) -> Result<()> {
@@ -311,28 +302,6 @@ impl Native {
                     .replace_graph(preset, scene, graph)?;
                 self.pending |=
                     changed && self.play && (preset, scene) == (setup.preset, setup.scene);
-            }
-            Action::Clear { target } => self.edit_graph_capture(target, None, None, None)?,
-            Action::ReverbMix { preset, scene, mix } => {
-                if !(0.0..=1.0).contains(&mix) {
-                    return Err("Reverb mix must be between zero and one".into());
-                }
-                let selected = (setup.preset, setup.scene) == (preset, scene);
-                let revision = setup.session.library.revision(preset, scene);
-                let live = selected
-                    && self.play
-                    && !self.pending
-                    && setup
-                        .session
-                        .can_update_mix(preset, scene, &setup.config, revision);
-                let library = Arc::make_mut(&mut setup.session.library);
-                library.set_reverb_mix(preset, scene, mix)?;
-                let updated = library.revision(preset, scene);
-                if live && updated != revision {
-                    setup.session.set_reverb_mix(mix, updated);
-                } else if selected && self.play && updated != revision {
-                    self.pending = true;
-                }
             }
             Action::Analysis { enabled, reference } => {
                 if !(400.0..=480.0).contains(&reference) {
@@ -770,10 +739,10 @@ impl App {
                 let capture = if let Some(kind) = target.slot()?.ir() {
                     CaptureImport::Ir(IrImport::read(name, kind, data)?)
                 } else {
-                    CaptureImport::Nam(NamImport::read(name, String::new(), data)?)
+                    CaptureImport::Nam(NamImport::read(name, data)?)
                 };
                 let mut native = self.native.lock().unwrap();
-                native.edit_graph_capture(target, Some(capture), None, None)?;
+                native.edit_graph_capture(target, capture, None, None)?;
                 Ok(native.state())
             }
             (Method::Post, "/catalog/apply") => {
@@ -782,7 +751,7 @@ impl App {
                 let mut native = self.native.lock().unwrap();
                 native.edit_graph_capture(
                     requested.target,
-                    Some(capture),
+                    capture,
                     Some(source),
                     requested.expected_model,
                 )?;
@@ -984,8 +953,9 @@ mod tests {
     #[test]
     fn native_state_contract() {
         let config = Config::default();
-        let mut session =
-            Session::new(toanwood::preset::Library::factory().unwrap(), 3.0, -10.0).unwrap();
+        let mut library = toanwood::preset::Library::starter_workspace().unwrap();
+        library.new_rig();
+        let mut session = Session::new(library, 3.0, -10.0).unwrap();
         session.active = Some(crate::session::Active {
             preset: 0,
             scene: 0,

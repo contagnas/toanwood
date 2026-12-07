@@ -177,7 +177,7 @@ export const nativeStateSchema = z.extend(levelsSchema, {
   error: z.nullable(z.string()), storage_error: z.nullable(z.string()), preset: z.number(), scene: z.number(),
   rigs: z.array(rigNameSchema), graph: graphSchema, graph_captures: z.record(z.string(), nativeCaptureSchema),
   meters: z.nullable(metersSchema), active_config: z.nullable(configSchema),
-  analysis: analysisSchema, scan: scanSchema, active_rig: z.nullable(activeRigSchema), rig_revision: z.optional(z.number()),
+  analysis: analysisSchema, scan: scanSchema, active_rig: z.nullable(activeRigSchema), rig_revision: z.number(),
 });
 type NativeState = z.infer<typeof nativeStateSchema>;
 type Device = z.infer<typeof deviceSchema>;
