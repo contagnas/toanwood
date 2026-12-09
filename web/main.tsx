@@ -321,7 +321,9 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
   return <>
     <TopBar>
       <RigPicker state={state} control={control} />
-      <span className="engine-name">{state.kind === "native" ? "Local audio" : "Browser audio"}</span>
+      <span className="engine-name" title={state.kind === "native" ? "Rigs and settings are shared by tabs connected to this server." : "Rigs and settings are stored in this browser."}>
+        {state.kind === "native" ? "Local audio" : "Browser audio"}
+      </span>
       {state.kind === "browser" && <button type="button" disabled={connecting} onClick={connect}>
         {localSetup === "starting" ? "Starting ToanWood Local…" : connecting ? "Connecting…" : localSetup === "ready" ? "Pair local audio" : "Connect local audio"}
       </button>}

@@ -42,6 +42,7 @@ library(
     ] + APPLE_LINK + select({":linux": ["@crates//:libc"], "//conditions:default": []}) + select({
         ":wasm": [],
         ":linux_musl": ["@crates//:cpal_pulse", "@crates//:ringbuf"],
+        ":linux": ["@crates//:cpal", "@crates//:jack", "@crates//:ringbuf"],
         "//conditions:default": ["@crates//:cpal", "@crates//:ringbuf"],
     }),
 )
@@ -74,7 +75,8 @@ APP_DEPS = [
     "@crates//:directories",
     "@crates//:ctrlc",
     "@crates//:getrandom",
-    "@crates//:tiny_http",
+    "@crates//:axum",
+    "@crates//:tokio",
     "@crates//:webbrowser",
     "@crates//:serde",
     "@crates//:serde_json",

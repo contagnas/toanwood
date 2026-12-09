@@ -267,7 +267,7 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
   const selectedNode = selection && "node" in selection ? graph.nodes.find(node => node.id === selection.node) : undefined;
   const selectedEdge = selection && "edge" in selection ? graph.edges.find(edge => edgeId(edge) === selection.edge) : undefined;
   const target = { preset: state.preset, scene: state.scene };
-  const expectedRevision = state.kind === "native" ? state.rig_revision : undefined;
+  const expectedRevision = state.kind === "native" ? state.workspace_revision : undefined;
   useEffect(() => () => captureRequest.current?.abort(), []);
 
   useEffect(() => {
@@ -293,7 +293,7 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
   }, [fitView, graph.nodes.length, initialized, nodes, settingsOpen, state.busy]);
 
   function save(next: EffectGraph) {
-    return control({ action: "graph", ...target, graph: next });
+    return control({ action: "graph", ...target, graph: next, expected_revision: expectedRevision });
   }
 
   function interact(id: string) {
@@ -408,7 +408,7 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
     openCatalog({ initialTone, target: (title, slot) => {
       const current = engine.store.get();
       if (current.preset !== target.preset || current.scene !== target.scene) throw new Error("The selected rig changed.");
-      const destination = { ...target, node: id, expected_revision: current.kind === "native" ? current.rig_revision : undefined };
+      const destination = { ...target, node: id, expected_revision: current.kind === "native" ? current.workspace_revision : undefined };
       const demo = current.graph.nodes.find(node => node.id === id);
       if (demo) {
         if (demo.type === captureTypes[slot]) return destination;

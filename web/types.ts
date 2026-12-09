@@ -59,7 +59,6 @@ export const browserWorkspaceSchema = z.object({
 });
 export type BrowserRig = z.infer<typeof browserRigSchema>;
 export type BrowserWorkspace = z.infer<typeof browserWorkspaceSchema>;
-
 export type Target = { preset: number; scene: number; node?: string | undefined };
 export type CaptureDestination = Target & {
   node: string;
@@ -147,6 +146,7 @@ export interface NativeEngineState extends CommonState {
   active_rig: z.infer<typeof activeRigSchema> | null;
   active_config: AudioConfig | null;
   rig_revision: number | undefined;
+  workspace_revision: number | undefined;
 }
 
 export interface BrowserEngineState extends CommonState {
@@ -175,7 +175,7 @@ export type SharedControl =
   | ({ action: "levels" } & LevelChanges)
   | { action: "route"; config: AudioConfig }
   | ({ action: "rig" } & Target)
-  | (Target & { action: "graph"; graph: EffectGraph })
+  | (Target & { action: "graph"; graph: EffectGraph; expected_revision?: number | undefined })
   | { action: "copy"; preset: number }
   | { action: "rename"; preset: number; name: string };
 

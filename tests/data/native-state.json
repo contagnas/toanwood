@@ -145,5 +145,6 @@
     "status": null
   },
   "scene": 0,
-  "storage_error": null
+  "storage_error": null,
+  "workspace_revision": 3
 }

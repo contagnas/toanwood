@@ -201,7 +201,7 @@ export function StarterVariantSelect({ engine, target, tone, slot, sha256, disab
         }
         await engine.importFile(slot, file, { ...target, keep_size: slot < 2,
           graph: { ...graph, nodes: graph.nodes.map(n => n === node ? { ...n, starterVariant: variant.sha256 } : n) },
-          expected_revision: current.kind === "native" ? current.rig_revision : undefined }, request.signal);
+          expected_revision: current.kind === "native" ? current.workspace_revision : undefined }, request.signal);
       } catch (error) {
         if (!request.signal.aborted) throw error;
       } finally {

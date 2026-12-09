@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod/mini";
 import { createBrowserEngine } from "./browser.ts";
@@ -156,6 +156,7 @@ const config = { ...defaultConfig };
 
 function state(channel = 0, muted = false, scanStatus: string | null = null) {
   return {
+    workspace_revision: 1,
     config: { ...config, channel }, backend: "default", requested: true, busy: false, playing: true,
     error: null, storage_error: null, input_db: 0, output_db: -12, muted, preset: 0, scene: 0,
     rigs: [{ name: "Rig 1", scenes: [] }],
@@ -193,45 +194,81 @@ function setupBrowser(values = new Map<string, string>()) {
   });
 }
 
-await test("a slow device probe leaves native state polling responsive", async t => {
+function nativeSockets(t: TestContext, initial = state()) {
   Object.defineProperty(globalThis, "location", { value: new URL(origin), configurable: true });
+  let sequence = 0;
+  function snapshot(current: ReturnType<typeof state>) {
+    return { ...current, sequence: ++sequence };
+  }
+  type Snapshot = ReturnType<typeof snapshot>;
+  const sockets = new Set<Socket>();
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    onopen?: () => void;
+    onmessage?: (event: MessageEvent<string>) => void;
+    onclose?: () => void;
+    constructor(url: URL) {
+      assert.equal(url.href, "ws://127.0.0.1:44100/api/v1/events");
+      sockets.add(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(secret: string) {
+      assert.equal(secret, token);
+      this.deliver(snapshot(initial));
+    }
+    deliver(data: Snapshot) {
+      this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(data) }));
+    }
+    close() {
+      this.readyState = 3;
+      sockets.delete(this);
+      this.onclose?.();
+    }
+  }
+  const original = globalThis.WebSocket;
+  Object.defineProperty(globalThis, "WebSocket", { value: Socket, configurable: true });
+  t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: original, configurable: true }));
+  return {
+    snapshot,
+    broadcast(data: Snapshot) { for (const socket of sockets) socket.deliver(data); },
+  };
+}
+
+await test("native tabs share streamed snapshots while device enumeration is pending", async t => {
+  const stream = nativeSockets(t);
   const probe = defer<Response>();
-  let current = state();
   let probes = 0;
   t.mock.method(globalThis, "fetch", (input: string) => {
-    const path = new URL(input).pathname;
-    if (path === "/api/v1/devices") {
-      probes++;
-      return probe.promise;
-    }
-    assert.equal(path, "/api/v1/state");
-    return Promise.resolve(Response.json(current));
+    assert.equal(new URL(input).pathname, "/api/v1/devices");
+    probes++;
+    return probe.promise.then(response => response.clone());
   });
-  const engine = createNativeEngine({ origin, token }, error => assert.fail(String(error)));
-  t.after(() => engine.close());
-  await engine.start();
-  await until(() => probes === 1);
-  current = state(1);
-  await until(() => engine.store.get().config.channel === 1);
-  assert.equal(probes, 1);
+  const first = createNativeEngine({ origin, token }, error => assert.fail(String(error)));
+  const next = createNativeEngine({ origin, token }, error => assert.fail(String(error)));
+  t.after(async () => { await Promise.all([first.close(), next.close()]); });
+  await Promise.all([first.start(), next.start()]);
+  assert.equal(probes, 2);
+  stream.broadcast(stream.snapshot(state(1, true)));
+  for (const engine of [first, next]) {
+    assert.equal(engine.store.get().config.channel, 1);
+    assert.equal(engine.store.get().levels?.muted, true);
+  }
   probe.resolve(Response.json({ backends: ["default"], devices: [] }));
-  await until(() => engine.store.get().backends.includes("default"));
+  await until(() => next.store.get().backends.includes("default"));
 });
 
-await test("native snapshots cannot regress a committed route, and mute bypasses a download", async t => {
-  Object.defineProperty(globalThis, "location", { value: new URL(origin), configurable: true });
-  const oldPoll = defer<Response>();
+await test("stale snapshots are ignored and mute bypasses a capture download", async t => {
+  const stream = nativeSockets(t);
+  const old = stream.snapshot(state());
   const download = defer<Response>();
-  let current = state();
-  let channelCommitted = false;
-  let stateRequests = 0;
   let catalogRequested = false;
   const muting: boolean[] = [];
   let heldLevels: ReturnType<typeof defer<Response>> | undefined;
   let devices = ["input"];
+  let current = state();
   t.mock.method(globalThis, "fetch", (input: string, options?: RequestInit) => {
     const path = new URL(input).pathname;
-    if (path === "/api/v1/state") return ++stateRequests === 2 ? oldPoll.promise : Promise.resolve(Response.json(current));
     if (path === "/api/v1/devices") return Promise.resolve(Response.json({
       backends: [], devices: devices.map(id => ({ id, name: id, input_channels: [2] })),
     }));
@@ -245,7 +282,6 @@ await test("native snapshots cannot regress a committed route, and mute bypasses
     const action = z.object({ action: z.string(), muted: z.optional(z.boolean()) }).parse(value);
     if (action.action === "route") {
       current = state(1);
-      channelCommitted = true;
     } else {
       const muted = action.muted ?? false;
       muting.push(muted);
@@ -256,26 +292,23 @@ await test("native snapshots cannot regress a committed route, and mute bypasses
         return pending.promise;
       }
     }
-    return Promise.resolve(Response.json(current));
+    return Promise.resolve(Response.json(stream.snapshot(current)));
   });
   const engine = createNativeEngine({ origin, token }, error => assert.fail(String(error)));
   t.after(() => engine.close());
   await engine.start();
-  await until(() => stateRequests === 2);
   await engine.control({ action: "route", config: { ...config, channel: 1 } });
-  assert.equal(channelCommitted, true);
-  oldPoll.resolve(Response.json(state()));
-  await delay(40);
+  stream.broadcast(old);
   assert.equal(engine.store.get().config.channel, 1);
 
   const tone: Tone = { id: 1, title: "Tone", user: { username: "test" }, format: "nam", gear: "amp" };
   const model: Model = { id: 1, name: "Delayed", model_url: "https://www.tone3000.com/file" };
   const result = engine.applyTone(1, tone, model, { preset: 0, scene: 0, node: "test-capture" }, new AbortController().signal);
   await until(() => catalogRequested);
+  const stale = stream.snapshot(state(1));
   await engine.control({ action: "levels", input_db: 0, output_db: -12, muted: true });
   assert.deepEqual(muting, [true]);
-  assert.equal(engine.store.get().levels?.muted, true);
-  download.resolve(Response.json(state(1)));
+  download.resolve(Response.json(stale));
   await result;
   assert.equal(engine.store.get().levels?.muted, true);
 
@@ -286,13 +319,13 @@ await test("native snapshots cannot regress a committed route, and mute bypasses
   const superseded = engine.control({ action: "levels", input_db: 0, output_db: -22, muted: true });
   const latest = engine.control({ action: "levels", input_db: 0, output_db: -26, muted: false });
   assert.deepEqual(muting, [true, false]);
-  levelsResponse.resolve(Response.json(state(1, false)));
+  levelsResponse.resolve(Response.json(stream.snapshot(state(1, false))));
   await Promise.all([first, superseded, latest]);
   assert.deepEqual(muting, [true, false, false]);
   assert.equal(engine.store.get().levels?.muted, false);
 
   devices = ["usb"];
-  current = state(1, true, "Input scan complete.");
+  stream.broadcast(stream.snapshot(state(1, true, "Input scan complete.")));
   await until(() => engine.telemetry.get().inputs.some(input => input.id === "usb"));
   assert.equal(engine.telemetry.get().inputs.some(input => input.id === "input"), false);
   assert.equal(engine.store.get().outputs.some(output => output.id === "usb"), true);

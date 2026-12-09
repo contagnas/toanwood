@@ -7,35 +7,48 @@ use crate::{
     settings::{self, AudioSettings},
     workspace::{Stamp, Workspace},
 };
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::{
+        Request, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    response::Response,
+    routing::get,
+};
 use directories::BaseDirs;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{self, Cursor, Read, Write},
+    io::{self, Write},
     net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     thread,
     time::Duration,
 };
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use toanwood::{
     Result,
     audio::{self, Config, scan},
     graph::Graph,
     preset::{CaptureImport, CaptureSource, IrImport, NamImport, RigSlot, SignalGraph},
 };
+use tokio::{net::TcpListener, sync::watch};
 use url::Url;
 
 const API: &str = "/api/v1";
 const CAPTURE_LIMIT: usize = 32 * 1024 * 1024;
 const JSON_LIMIT: usize = 256 * 1024;
 const POLL: Duration = Duration::from_millis(40);
+const STARTUP_GRACE: Duration = Duration::from_secs(45);
+const RECONNECT_GRACE: Duration = Duration::from_secs(10);
 const SLOTS: [RigSlot; 4] = [
     RigSlot::Nam,
     RigSlot::Nam,
@@ -121,6 +134,7 @@ enum Action {
         preset: usize,
         scene: usize,
         graph: SignalGraph,
+        expected_revision: Option<u64>,
     },
     Analysis {
         enabled: bool,
@@ -198,7 +212,7 @@ impl Native {
         if let Some(graph) = target.graph {
             if target
                 .expected_revision
-                .is_some_and(|revision| revision != library.revision(target.preset, target.scene))
+                .is_some_and(|revision| revision != library.edit_revision())
             {
                 return Err("The graph changed before the capture could be placed".into());
             }
@@ -297,7 +311,13 @@ impl Native {
                 preset,
                 scene,
                 graph,
+                expected_revision,
             } => {
+                if expected_revision
+                    .is_some_and(|revision| revision != setup.session.library.edit_revision())
+                {
+                    return Err("Another tab changed the rig. Try the edit again.".into());
+                }
                 let changed = Arc::make_mut(&mut setup.session.library)
                     .replace_graph(preset, scene, graph)?;
                 self.pending |=
@@ -328,14 +348,19 @@ impl Native {
                 }
             }
         }
+        self.save_settings(false);
+        self.tick();
+        Ok(())
+    }
+
+    fn save_settings(&mut self, closing: bool) {
         self.setup.settings.remember(
             &self.setup.config,
             self.setup.input_db,
             self.setup.output_db,
-            false,
+            self.setup.session.controls.mute.load(Ordering::Relaxed),
+            closing,
         );
-        self.tick();
-        Ok(())
     }
 
     fn state(&self) -> Value {
@@ -369,6 +394,7 @@ impl Native {
             })
             .collect();
         json!({
+            "workspace_revision": library.edit_revision(),
             "config": config, "backend": config.backend_name().ok(), "requested": self.play,
             "busy": session.busy() || self.pending, "playing": session.active.is_some(),
             "error": session.error, "storage_error": workspace.as_ref().and_then(|w| w.error.as_ref()).or(settings.error.as_ref()),
@@ -391,22 +417,20 @@ impl Native {
     }
 
     fn finish(&mut self) -> bool {
+        self.save_settings(true);
         let audio_closed = self.setup.session.shutdown();
         let stamp = self.stamp();
         if let Some(workspace) = &mut self.setup.workspace {
             workspace.finish(stamp, &self.setup.session.library);
         }
-        self.setup.settings.remember(
-            &self.setup.config,
-            self.setup.input_db,
-            self.setup.output_db,
-            true,
-        );
         audio_closed
     }
 }
 
 struct App {
+    events: watch::Sender<Arc<str>>,
+    connections: watch::Sender<Connections>,
+    sequence: AtomicU64,
     native: Mutex<Native>,
     device_probe: Mutex<()>,
     catalog: Catalog,
@@ -416,27 +440,72 @@ struct App {
     token: String,
 }
 
-type HttpResponse = Response<Cursor<Vec<u8>>>;
-
-fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-    request
-        .headers()
-        .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str())
+#[derive(Clone, Copy, Default)]
+struct Connections {
+    tabs: usize,
+    opened: bool,
 }
 
-fn add_header(response: &mut HttpResponse, name: &str, value: &str) {
-    if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
-        response.add_header(header);
+struct ConnectedTab(watch::Sender<Connections>);
+
+impl ConnectedTab {
+    fn new(connections: &watch::Sender<Connections>) -> Self {
+        connections.send_modify(|state| {
+            state.opened = true;
+            state.tabs += 1;
+        });
+        Self(connections.clone())
+    }
+}
+
+impl Drop for ConnectedTab {
+    fn drop(&mut self) {
+        self.0.send_modify(|state| state.tabs -= 1);
+    }
+}
+
+async fn wait_for_idle(
+    mut connections: watch::Receiver<Connections>,
+    startup: Duration,
+    reconnect: Duration,
+) {
+    loop {
+        let state = *connections.borrow_and_update();
+        if state.tabs > 0 {
+            if connections.changed().await.is_err() {
+                return;
+            }
+        } else {
+            let grace = if state.opened { reconnect } else { startup };
+            tokio::select! {
+                biased;
+                changed = connections.changed() => if changed.is_err() { return; },
+                _ = tokio::time::sleep(grace) => return,
+            }
+        }
+    }
+}
+
+type HttpResponse = Response;
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
+}
+
+fn add_header(response: &mut HttpResponse, name: &'static str, value: &str) {
+    if let Ok(value) = HeaderValue::from_str(value) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(name), value);
     }
 }
 
 fn bytes(status: u16, mime: &str, data: Vec<u8>) -> HttpResponse {
-    let mut response = Response::from_data(data).with_status_code(StatusCode(status));
-    add_header(&mut response, "Content-Type", mime);
-    add_header(&mut response, "X-Content-Type-Options", "nosniff");
-    add_header(&mut response, "Cache-Control", "no-store");
+    let mut response = Response::new(Body::from(data));
+    *response.status_mut() = StatusCode::from_u16(status).expect("valid HTTP status");
+    add_header(&mut response, "content-type", mime);
+    add_header(&mut response, "x-content-type-options", "nosniff");
+    add_header(&mut response, "cache-control", "no-store");
     response
 }
 
@@ -478,30 +547,153 @@ fn failure(status: u16, message: impl ToString) -> HttpResponse {
     response(status, json!({"error": message.to_string()}))
 }
 
-fn body(request: &mut Request, limit: usize, mime: &str) -> Result<Vec<u8>> {
-    if !header(request, "Content-Type").is_some_and(|value| value.split(';').next() == Some(mime)) {
-        return Err(format!("Expected {mime}").into());
-    }
-    if request.body_length().is_some_and(|len| len > limit) {
-        return Err("Request body is too large".into());
-    }
-    let mut output = Vec::new();
-    request
-        .as_reader()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut output)?;
-    if output.len() > limit {
-        return Err("Request body is too large".into());
-    }
-    Ok(output)
+fn json_body<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
+    Ok(serde_json::from_slice(data)?)
 }
 
-fn json_body<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
-    Ok(serde_json::from_slice(&body(
-        request,
-        JSON_LIMIT,
-        "application/json",
-    )?)?)
+async fn http(State(app): State<Arc<App>>, request: Request) -> HttpResponse {
+    let (parts, body) = request.into_parts();
+    let origin = header(&parts.headers, "origin");
+    if !app.accepts(&parts.headers) {
+        return failure(403, "This origin cannot access ToanWood.");
+    }
+
+    let path = parts.uri.path();
+    let api = path.strip_prefix(API);
+    let mut reply = async {
+        if parts.method == Method::OPTIONS && api.is_some() {
+            return bytes(204, "text/plain", vec![]);
+        }
+        if api.is_some_and(|path| !matches!(path, "/hello" | "/bootstrap"))
+            && !app.authorized(&parts.headers)
+        {
+            return failure(401, "Connect to the local audio server first.");
+        }
+        if parts.method == Method::GET && matches!(api, Some("/hello" | "/bootstrap" | "/session"))
+        {
+            return app.route(
+                Method::GET,
+                path,
+                parts.uri.query().unwrap_or_default(),
+                &parts.headers,
+                &[],
+            );
+        }
+        let limit = match (parts.method.clone(), api) {
+            (Method::POST, Some("/capture")) => {
+                Some((CAPTURE_LIMIT + JSON_LIMIT, "application/octet-stream"))
+            }
+            (Method::POST, Some(_)) => Some((JSON_LIMIT, "application/json")),
+            _ => None,
+        };
+        let data = if let Some((limit, mime)) = limit {
+            if !header(&parts.headers, "content-type")
+                .is_some_and(|type_| type_.split(';').next() == Some(mime))
+            {
+                return failure(400, format!("Expected {mime}"));
+            }
+            match tokio::time::timeout(Duration::from_secs(60), to_bytes(body, limit)).await {
+                Ok(Ok(data)) => data,
+                _ => {
+                    return failure(
+                        400,
+                        "Could not read the request body within its size and time limits.",
+                    );
+                }
+            }
+        } else {
+            Default::default()
+        };
+        let method = parts.method.clone();
+        let uri = parts.uri.clone();
+        let headers = parts.headers.clone();
+        tokio::task::spawn_blocking(move || {
+            app.route(
+                method,
+                uri.path(),
+                uri.query().unwrap_or_default(),
+                &headers,
+                &data,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| failure(500, "Local request failed."))
+    }
+    .await;
+    add_header(
+        &mut reply,
+        "vary",
+        "Origin, Access-Control-Request-Private-Network",
+    );
+    if let Some(origin) = origin {
+        add_header(&mut reply, "access-control-allow-origin", origin);
+        if parts.method == Method::OPTIONS {
+            add_header(
+                &mut reply,
+                "access-control-allow-methods",
+                "GET, POST, OPTIONS",
+            );
+            add_header(
+                &mut reply,
+                "access-control-allow-headers",
+                "Authorization, Content-Type, X-ToanWood-Client",
+            );
+            if header(&parts.headers, "access-control-request-private-network") == Some("true") {
+                add_header(&mut reply, "access-control-allow-private-network", "true");
+            }
+            add_header(&mut reply, "access-control-max-age", "300");
+        }
+    }
+    reply
+}
+
+async fn events(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    socket: WebSocketUpgrade,
+) -> Response {
+    if !app.accepts(&headers) || header(&headers, "origin").is_none() {
+        return failure(403, "This origin cannot connect to ToanWood.");
+    }
+    socket
+        .max_message_size(256)
+        .max_frame_size(256)
+        .on_upgrade(move |socket| send_events(app, socket))
+}
+
+async fn send_events(app: Arc<App>, mut socket: WebSocket) {
+    let token = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
+    if !matches!(token, Ok(Some(Ok(Message::Text(ref token)))) if secret_eq(token.as_str(), &app.token))
+    {
+        return;
+    }
+    let _tab = ConnectedTab::new(&app.connections);
+    let mut states = app.events.subscribe();
+    loop {
+        let state = states.borrow_and_update().clone();
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                socket.send(Message::text(state.as_ref()))
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+        loop {
+            tokio::select! {
+                change = states.changed() => {
+                    if change.is_err() { return; }
+                    break;
+                }
+                message = socket.recv() => match message {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => (),
+                    _ => return,
+                }
+            }
+        }
+    }
 }
 
 impl App {
@@ -509,59 +701,42 @@ impl App {
         host == format!("127.0.0.1:{}", self.port) || host == format!("localhost:{}", self.port)
     }
 
-    fn handle(&self, mut request: Request) {
-        let host_ok = header(&request, "Host").is_some_and(|host| self.allows_host(host));
-        let origin = header(&request, "Origin").map(str::to_owned);
-        let allowed = origin
-            .as_ref()
-            .is_none_or(|origin| self.origins.contains(origin));
-        let mut reply = if !host_ok || !allowed {
-            failure(403, "This origin cannot access ToanWood.")
-        } else {
-            self.route(&mut request)
-        };
-        if host_ok && allowed {
-            add_header(
-                &mut reply,
-                "Vary",
-                "Origin, Access-Control-Request-Private-Network",
-            );
-            if let Some(origin) = origin {
-                add_header(&mut reply, "Access-Control-Allow-Origin", &origin);
-                if request.method() == &Method::Options {
-                    add_header(
-                        &mut reply,
-                        "Access-Control-Allow-Methods",
-                        "GET, POST, OPTIONS",
-                    );
-                    add_header(
-                        &mut reply,
-                        "Access-Control-Allow-Headers",
-                        "Authorization, Content-Type, X-ToanWood-Client",
-                    );
-                    if header(&request, "Access-Control-Request-Private-Network") == Some("true") {
-                        add_header(&mut reply, "Access-Control-Allow-Private-Network", "true");
-                    }
-                    add_header(&mut reply, "Access-Control-Max-Age", "300");
-                }
-            }
-        }
-        let _ = request.respond(reply);
+    fn accepts(&self, headers: &HeaderMap) -> bool {
+        header(headers, "host").is_some_and(|host| self.allows_host(host))
+            && (!headers.contains_key("origin")
+                || header(headers, "origin").is_some_and(|origin| self.origins.contains(origin)))
     }
 
-    fn route(&self, request: &mut Request) -> HttpResponse {
-        let target = request.url().to_owned();
-        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        header(headers, "authorization")
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|value| secret_eq(value, &self.token))
+    }
+
+    fn publish(&self, native: &Native) -> Value {
+        let mut state = native.state();
+        state["sequence"] = json!(self.sequence.fetch_add(1, Ordering::Relaxed));
+        self.events.send_replace(Arc::from(state.to_string()));
+        state
+    }
+
+    fn route(
+        &self,
+        method: Method,
+        path: &str,
+        query: &str,
+        headers: &HeaderMap,
+        data: &[u8],
+    ) -> HttpResponse {
         let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
             .into_owned()
             .collect();
-        match (request.method(), path.strip_prefix(API)) {
-            (&Method::Options, Some(_)) => bytes(204, "text/plain", vec![]),
-            (&Method::Get, Some("/hello")) => response(200, json!({"app":"toanwood","version":1})),
-            (&Method::Get, Some("/bootstrap")) => {
+        match (method, path.strip_prefix(API)) {
+            (Method::GET, Some("/hello")) => response(200, json!({"app":"toanwood","version":1})),
+            (Method::GET, Some("/bootstrap")) => {
                 // A cross-origin caller cannot forge Fetch Metadata.
-                let same_site = header(request, "Sec-Fetch-Site") == Some("same-origin");
-                let explicit = header(request, "X-ToanWood-Client") == Some("1");
+                let same_site = header(headers, "sec-fetch-site") == Some("same-origin");
+                let explicit = header(headers, "x-toanwood-client") == Some("1");
                 let trusted_pair = params
                     .get("origin")
                     .is_none_or(|o| self.origins.contains(o));
@@ -571,19 +746,11 @@ impl App {
                     failure(403, "Open the local ToanWood page to pair.")
                 }
             }
-            (_, Some(api_path)) => {
-                let valid = header(request, "Authorization")
-                    .and_then(|value| value.strip_prefix("Bearer "))
-                    .is_some_and(|value| secret_eq(value, &self.token));
-                if !valid {
-                    return failure(401, "Connect to the local audio server first.");
-                }
-                match self.api(request, api_path, &params) {
-                    Ok(value) => response(200, value),
-                    Err(error) => failure(400, error),
-                }
-            }
-            (&Method::Get, None) if path == "/pair" => {
+            (method, Some(api_path)) => match self.api(method, api_path, &params, data) {
+                Ok(value) => response(200, value),
+                Err(error) => failure(400, error),
+            },
+            (Method::GET, None) if path == "/pair" => {
                 if params
                     .get("origin")
                     .is_some_and(|o| self.origins.contains(o))
@@ -593,10 +760,10 @@ impl App {
                         "text/html; charset=utf-8",
                         include_bytes!("server/pair.html").to_vec(),
                     );
-                    add_header(&mut reply, "X-Frame-Options", "DENY");
+                    add_header(&mut reply, "x-frame-options", "DENY");
                     add_header(
                         &mut reply,
-                        "Content-Security-Policy",
+                        "content-security-policy",
                         "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
                     );
                     reply
@@ -607,76 +774,30 @@ impl App {
                     )
                 }
             }
-            (&Method::Get, None) if path == "/starter-tones/catalog.json" => {
-                let index = BaseDirs::new()
-                    .map(|dirs| dirs.data_dir().join("toanwood/starter-catalog.json"));
-                match index.and_then(|path| fs::read(path).ok()) {
-                    Some(data) => bytes(200, "application/json", data),
-                    None => failure(404, "Starter tone index is unavailable."),
-                }
-            }
-            (&Method::Get, None) => self.asset(if path == "/" {
-                "index.html"
-            } else {
-                path.trim_start_matches('/')
-            }),
-            _ => failure(404, "Not found"),
-        }
-    }
-
-    fn asset(&self, name: &str) -> HttpResponse {
-        if name.starts_with('.')
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-        {
-            return failure(404, "Not found");
-        }
-        let mime = match name.rsplit('.').next() {
-            Some("html") => "text/html; charset=utf-8",
-            Some("js") => "text/javascript; charset=utf-8",
-            Some("css") => "text/css; charset=utf-8",
-            Some("png") => "image/png",
-            Some("wasm") => "application/wasm",
-            Some("nam") => "application/octet-stream",
-            Some("LICENSE" | "md") => "text/plain; charset=utf-8",
-            _ => return failure(404, "Not found"),
-        };
-        let data = match &self.web_root {
-            Some(root) => fs::read(root.join(name)).ok(),
-            None => embedded_asset(name).map(<[u8]>::to_vec),
-        };
-        match data {
-            Some(data) => {
-                let mut reply = bytes(200, mime, data);
-                add_header(&mut reply, "X-Frame-Options", "DENY");
-                add_header(
-                    &mut reply,
-                    "Content-Security-Policy",
-                    "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
-                );
-                reply
-            }
-            None if name == "index.html" => bytes(
-                503,
-                "text/plain; charset=utf-8",
-                b"The specified web UI directory does not contain index.html.".to_vec(),
+            (Method::GET | Method::HEAD, None) => asset(
+                self.web_root.as_deref(),
+                if path == "/" {
+                    "index.html"
+                } else {
+                    path.trim_start_matches('/')
+                },
             ),
-            None => failure(404, "Not found"),
+            _ => failure(404, "Not found"),
         }
     }
 
     fn api(
         &self,
-        request: &mut Request,
+        method: Method,
         path: &str,
         params: &HashMap<String, String>,
+        data: &[u8],
     ) -> Result<Value> {
         let param = |name: &str| params.get(name).map(String::as_str).unwrap_or_default();
-        let method = request.method().clone();
         match (method, path) {
-            (Method::Get, "/state") => Ok(self.native.lock().unwrap().state()),
-            (Method::Get, "/devices") => {
+            (Method::GET, "/state") => Ok(self.native.lock().unwrap().state()),
+            (Method::GET, "/session") => Ok(json!({})),
+            (Method::GET, "/devices") => {
                 // A device backend can stall during enumeration. Leave other workers available.
                 let _probe = self
                     .device_probe
@@ -689,13 +810,13 @@ impl App {
                 };
                 Ok(json!({"backends": audio::backends(), "devices": audio::devices(backend)?}))
             }
-            (Method::Post, "/control") => {
-                let action = json_body(request)?;
+            (Method::POST, "/control") => {
+                let action = json_body(data)?;
                 let mut native = self.native.lock().unwrap();
                 native.control(action)?;
-                Ok(native.state())
+                Ok(self.publish(&native))
             }
-            (Method::Post, "/capture") => {
+            (Method::POST, "/capture") => {
                 let graph_bytes = params
                     .get("graph_bytes")
                     .map(|value| value.parse::<usize>())
@@ -704,11 +825,9 @@ impl App {
                 if graph_bytes > JSON_LIMIT {
                     return Err("Capture graph is too large".into());
                 }
-                let data = body(
-                    request,
-                    CAPTURE_LIMIT + graph_bytes,
-                    "application/octet-stream",
-                )?;
+                if data.len() > CAPTURE_LIMIT + graph_bytes {
+                    return Err("Capture file exceeds 32 MiB".into());
+                }
                 let (graph, data) = data
                     .split_at_checked(graph_bytes)
                     .ok_or("Missing capture graph")?;
@@ -743,10 +862,10 @@ impl App {
                 };
                 let mut native = self.native.lock().unwrap();
                 native.edit_graph_capture(target, capture, None, None)?;
-                Ok(native.state())
+                Ok(self.publish(&native))
             }
-            (Method::Post, "/catalog/apply") => {
-                let requested: catalog::Apply = json_body(request)?;
+            (Method::POST, "/catalog/apply") => {
+                let requested: catalog::Apply = json_body(data)?;
                 let (capture, source) = self.catalog.download(&requested)?;
                 let mut native = self.native.lock().unwrap();
                 native.edit_graph_capture(
@@ -755,13 +874,55 @@ impl App {
                     Some(source),
                     requested.expected_model,
                 )?;
-                Ok(native.state())
+                Ok(self.publish(&native))
             }
             (method, path) if path.starts_with("/catalog/") => {
-                self.catalog.api(method, path, params, request)
+                self.catalog.api(method, path, params, data)
             }
             _ => Err("Unknown API method or path".into()),
         }
+    }
+}
+
+fn asset(web_root: Option<&std::path::Path>, name: &str) -> HttpResponse {
+    if name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return failure(404, "Not found");
+    }
+    let mime = match name.rsplit('.').next() {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("png") => "image/png",
+        Some("wasm") => "application/wasm",
+        Some("nam") => "application/octet-stream",
+        Some("LICENSE" | "md") => "text/plain; charset=utf-8",
+        _ => return failure(404, "Not found"),
+    };
+    let data = match web_root {
+        Some(root) => fs::read(root.join(name)).ok(),
+        None => embedded_asset(name).map(<[u8]>::to_vec),
+    };
+    match data {
+        Some(data) => {
+            let mut reply = bytes(200, mime, data);
+            add_header(&mut reply, "x-frame-options", "DENY");
+            add_header(
+                &mut reply,
+                "content-security-policy",
+                "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+            );
+            reply
+        }
+        None if name == "index.html" => bytes(
+            503,
+            "text/plain; charset=utf-8",
+            b"The specified web UI directory does not contain index.html.".to_vec(),
+        ),
+        None => failure(404, "Not found"),
     }
 }
 
@@ -849,27 +1010,23 @@ fn open_local_ui(address: &str) {
 }
 
 pub fn run(mut setup: Setup, options: Options) -> Result<()> {
-    let server = match Server::http(SocketAddrV4::new(Ipv4Addr::LOCALHOST, options.port)) {
-        Ok(server) => Arc::new(server),
-        Err(error)
-            if options.reuse_existing
-                && error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::AddrInUse)
-                && is_running(options.port) =>
-        {
-            if options.open_browser {
-                open_local_ui(&format!("http://127.0.0.1:{}/", options.port));
+    let listener =
+        match std::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, options.port)) {
+            Ok(listener) => listener,
+            Err(error)
+                if options.reuse_existing
+                    && error.kind() == io::ErrorKind::AddrInUse
+                    && is_running(options.port) =>
+            {
+                if options.open_browser {
+                    open_local_ui(&format!("http://127.0.0.1:{}/", options.port));
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-    let port = server
-        .server_addr()
-        .to_ip()
-        .ok_or("Missing loopback address")?
-        .port();
+            Err(error) => return Err(error.into()),
+        };
+    let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
     let stamp = Stamp {
         revision: setup.session.library.edit_revision(),
         preset: setup.preset,
@@ -879,6 +1036,9 @@ pub fn run(mut setup: Setup, options: Options) -> Result<()> {
         workspace.begin(stamp);
     }
     let app = Arc::new(App {
+        events: watch::channel(Arc::from("")).0,
+        connections: watch::channel(Connections::default()).0,
+        sequence: AtomicU64::new(1),
         native: Mutex::new(Native {
             setup,
             play: options.start_audio,
@@ -894,40 +1054,51 @@ pub fn run(mut setup: Setup, options: Options) -> Result<()> {
         web_root: options.web_root,
         token: api_token()?,
     });
-    let running = Arc::new(AtomicBool::new(true));
-    let shutdown = Arc::clone(&running);
-    ctrlc::set_handler(move || shutdown.store(false, Ordering::Relaxed))?;
-    let mut workers = Vec::new();
-    for _ in 0..4 {
-        let (app, server, running) = (Arc::clone(&app), Arc::clone(&server), Arc::clone(&running));
-        workers.push(thread::spawn(move || {
-            while running.load(Ordering::Relaxed) {
-                match server.recv_timeout(POLL) {
-                    Ok(Some(request)) => app.handle(request),
-                    Ok(None) => (),
-                    Err(error) => {
-                        eprintln!("Local HTTP: {error}");
-                        break;
-                    }
-                }
-            }
-        }));
-    }
+    app.publish(&app.native.lock().unwrap());
+    let (shutdown, mut stopped) = watch::channel(false);
+    ctrlc::set_handler(move || {
+        let _ = shutdown.send(true);
+    })?;
+    let runtime = runtime()?;
     let address = format!("http://127.0.0.1:{port}/");
     println!("ToanWood is available at {address}");
     if options.open_browser {
         open_local_ui(&address);
     }
-    while running.load(Ordering::Relaxed) {
-        if let Ok(mut native) = app.native.try_lock() {
-            native.tick();
+    let result = runtime.block_on(async {
+        let listener = TcpListener::from_std(listener)?;
+        let state = Arc::clone(&app);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(POLL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ticks = 0;
+            loop {
+                ticker.tick().await;
+                if let Ok(mut native) = state.native.try_lock() {
+                    native.tick();
+                    if ticks % 3 == 0 {
+                        state.publish(&native);
+                    }
+                    ticks += 1;
+                }
+            }
+        });
+        let router = Router::new()
+            .route("/api/v1/events", get(events))
+            .fallback(http)
+            .with_state(Arc::clone(&app));
+        tokio::select! {
+            result = axum::serve(listener, router) => result,
+            _ = stopped.changed() => Ok(()),
+            _ = wait_for_idle(app.connections.subscribe(), STARTUP_GRACE, RECONNECT_GRACE) => {
+                println!("No tabs are connected. Stopping ToanWood Local.");
+                Ok(())
+            },
         }
-        thread::sleep(POLL);
-    }
+    });
+    runtime.shutdown_timeout(Duration::from_millis(100));
     let audio_closed = app.native.lock().unwrap().finish();
     app.catalog.cancel();
-    // An in-flight HTTP upload or remote catalog request must not keep audio alive on exit.
-    drop(workers);
     if !audio_closed {
         eprintln!("The audio backend did not close in time. Exiting ToanWood.");
         // Exit handlers in the driver can also block if the audio worker
@@ -943,12 +1114,52 @@ pub fn run(mut setup: Setup, options: Options) -> Result<()> {
         #[cfg(not(unix))]
         std::process::exit(0);
     }
-    Ok(())
+    result.map_err(Into::into)
+}
+
+fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(16)
+        .enable_all()
+        .build()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn idle_shutdown_waits_for_the_last_tab_and_allows_reconnects() {
+        let (connections, changes) = watch::channel(Connections::default());
+        let first = ConnectedTab::new(&connections);
+        let second = ConnectedTab::new(&connections);
+        let grace = Duration::from_millis(100);
+        let mut shutdown = tokio::spawn(wait_for_idle(changes, Duration::from_secs(1), grace));
+        drop(first);
+        assert!(
+            tokio::time::timeout(grace * 2, &mut shutdown)
+                .await
+                .is_err()
+        );
+        drop(second);
+        assert!(
+            tokio::time::timeout(grace / 3, &mut shutdown)
+                .await
+                .is_err()
+        );
+        let reconnect = ConnectedTab::new(&connections);
+        assert!(
+            tokio::time::timeout(grace * 2, &mut shutdown)
+                .await
+                .is_err()
+        );
+        drop(reconnect);
+        tokio::time::timeout(grace * 3, shutdown)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn native_state_contract() {

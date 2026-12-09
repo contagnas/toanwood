@@ -16,7 +16,8 @@ Allow the app to open if prompted, then choose **Pair local audio** the first ti
 With Nix, run `nix run github:contagnas/toanwood -- serve`. The server
 listens on `http://127.0.0.1:44100`. Use the default port for discovery from a
 hosted UI. `--port` and `--web-root` are available for a local development
-instance. The server keeps running if the browser closes.
+instance. ToanWood Local allows 45 seconds for the first tab to connect and
+stops 10 seconds after the last authenticated WebSocket disconnects.
 
 ## Hosted UI
 
@@ -79,7 +80,7 @@ access if prompted, then approve the requesting origin in the localhost pairing
 window. The hosted UI remembers the token for that server. If the UI server uses
 Cross-Origin-Opener-Policy, allow the pairing popup to retain its opener. If it
 sets a Content Security Policy, include `http://127.0.0.1:44100` in
-`connect-src`. On supported Chrome versions, the UI marks the fetch destination
+`connect-src` along with `ws://127.0.0.1:44100`. On supported Chrome versions, the UI marks the fetch destination
 as loopback. [Chrome Local Network Access](https://developer.chrome.com/docs/modern-web-guidance/guides/security/local-network-access)
 
 CORS responses echo the approved origin and include `Vary: Origin`. Preflights
@@ -94,12 +95,18 @@ directory and kept out of the application URL.
 
 Paths are relative to `/api/v1`. JSON mutations use
 `Content-Type: application/json`. Successful responses contain JSON. Failures
-include an `error` string. Poll `/state` for playback and diagnostics updates.
+include an `error` string. Tabs receive rig, routing, playback, and diagnostic
+snapshots over the WebSocket. The server checks the browser's exact origin at
+upgrade and expects the bearer token as the first text frame. The token stays
+out of the URL. WebSocket snapshots and mutation responses carry a `sequence`
+so a delayed reply cannot replace newer state.
 
 | Method and path | Result |
 | --- | --- |
 | `GET /hello` | Public discovery, including `app: "toanwood"` and `version: 1` |
 | `GET /state` | Rig names, scenes, the selected graph and node captures, routing, levels, analysis and scan results |
+| `GET /session` | Verify a previously paired bearer token |
+| `GET /events` (WebSocket) | Authenticated stream of complete state snapshots |
 | `GET /devices?backend=default` | Native backend names and the devices for the requested backend |
 | `POST /control` | Apply a control action and return the updated state |
 | `POST /capture?preset=0&scene=0&slot=1&node=amp&name=example.nam` | Import the raw NAM or WAV body into a graph node using `application/octet-stream` |
@@ -117,6 +124,8 @@ with a `config` object, `levels` with `input_db`, `output_db` and `muted`,
 and a `graph` object containing `nodes` and `edges`. Graphs are directed and
 acyclic with fixed `__input__` and `__output__` IDs. Each node can include an
 `{x, y}` position. Changes to positions alone keep the playing graph intact.
+Pass the latest `workspace_revision` as `expected_revision` when replacing a
+graph so concurrent edits cannot overwrite newer changes.
 Use `node` with imports and catalog operations to target an effect
 instance. Use `slot=1` for NAM, `slot=2` for a cabinet IR, or `slot=3` for
 a reverb IR. To create a node and load its capture in one operation, prefix

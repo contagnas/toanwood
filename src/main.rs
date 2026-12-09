@@ -393,6 +393,10 @@ fn run() -> Result<()> {
             let output_db = args.number("output-db", settings.saved.output_db, -60.0, 6.0)?;
             settings.begin(&config, input_db, output_db);
             let session = session::Session::new(library, input_db, output_db)?;
+            session
+                .controls
+                .mute
+                .store(settings.saved.muted, std::sync::atomic::Ordering::Relaxed);
             let port = args.integer("port", 44100, 1, 65535)? as u16;
             let options = server::Options {
                 port,

@@ -2,6 +2,7 @@ use super::{Target, json_body};
 use crate::tone3000::{
     self, Architecture, BrowserFlow, BrowserPurpose, Client, Feed, LoginStore, User,
 };
+use axum::http::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -13,7 +14,6 @@ use std::{
     },
     thread,
 };
-use tiny_http::{Method, Request};
 use toanwood::{
     Result,
     preset::{CaptureImport, CaptureSource, RigSlot},
@@ -198,12 +198,12 @@ impl Catalog {
         method: Method,
         path: &str,
         params: &HashMap<String, String>,
-        request: &mut Request,
+        data: &[u8],
     ) -> Result<Value> {
         let param = |name: &str| params.get(name).map(String::as_str).unwrap_or_default();
         let page = || param("page").parse::<usize>().unwrap_or(1).clamp(1, 10000);
         match (method, path) {
-            (Method::Get, "/catalog/session") => {
+            (Method::GET, "/catalog/session") => {
                 let mut state = self.state.lock().unwrap();
                 state.poll(self.store.as_ref());
                 Ok(json!({
@@ -212,8 +212,8 @@ impl Catalog {
                     "error": state.error.as_ref().cloned().or_else(|| state.account.as_ref()?.client.login_error()),
                 }))
             }
-            (Method::Post, "/catalog/authorize") => {
-                let auth: Authorize = json_body(request)?;
+            (Method::POST, "/catalog/authorize") => {
+                let auth: Authorize = json_body(data)?;
                 let purpose = match (auth.slot, auth.architecture.as_deref()) {
                     (None, None) => BrowserPurpose::SignIn,
                     (index, version) => BrowserPurpose::SelectTone(
@@ -235,11 +235,11 @@ impl Catalog {
                 })?;
                 Ok(json!({"url": url}))
             }
-            (Method::Post, "/catalog/cancel") => {
+            (Method::POST, "/catalog/cancel") => {
                 self.cancel();
                 Ok(json!({}))
             }
-            (Method::Post, "/catalog/signout") => {
+            (Method::POST, "/catalog/signout") => {
                 let mut state = self.state.lock().unwrap();
                 state.cancel();
                 if let Some(account) = &state.account {
@@ -251,14 +251,14 @@ impl Catalog {
                 *state = State::default();
                 Ok(json!({}))
             }
-            (Method::Get, "/catalog/trending") => {
+            (Method::GET, "/catalog/trending") => {
                 let (client, busy) = self.account_client();
                 match client {
                     Some(client) => Ok(serde_json::to_value(client.trending()?)?),
                     None => Ok(json!({"data": [], "busy": busy})),
                 }
             }
-            (Method::Get, "/catalog/feed") => {
+            (Method::GET, "/catalog/feed") => {
                 let feed = match param("feed") {
                     "trending" => Feed::Trending,
                     "latest" => Feed::Latest,
@@ -271,12 +271,16 @@ impl Catalog {
                     .get("slot")
                     .map(|value| slot(value.parse()?))
                     .transpose()?;
-                Ok(serde_json::to_value(self.client()?.feed(feed, page(), scope)?)?)
+                Ok(serde_json::to_value(self.client()?.feed(
+                    feed,
+                    page(),
+                    scope,
+                )?)?)
             }
-            (Method::Get, "/catalog/tone") => Ok(serde_json::to_value(
+            (Method::GET, "/catalog/tone") => Ok(serde_json::to_value(
                 self.client()?.tone(param("id").parse()?)?,
             )?),
-            (Method::Get, "/catalog/models") => {
+            (Method::GET, "/catalog/models") => {
                 let client = self.client()?;
                 let tone = client.tone(param("tone").parse()?)?;
                 Ok(serde_json::to_value(client.models(

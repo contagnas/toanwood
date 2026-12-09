@@ -1,5 +1,7 @@
 //! Cross-platform CPAL I/O. Callbacks only copy/convert samples; a separate
 //! worker owns the DSP. Bounded SPSC queues isolate device deadlines from DSP.
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+mod jack_io;
 pub mod scan;
 
 use crate::{BLOCK, Result, SAMPLE_RATE, effects::db, graph::Graph};
@@ -70,7 +72,12 @@ fn host(backend: &str) -> Result<cpal::Host> {
     Ok(cpal::host_from_id(host_id(backend)?)?)
 }
 pub fn devices(backend: &str) -> Result<Vec<DeviceInfo>> {
-    let host = host(backend)?;
+    let id = host_id(backend)?;
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if id == cpal::HostId::Jack {
+        return Ok(jack_io::devices());
+    }
+    let host = cpal::host_from_id(id)?;
     let mut result = Vec::new();
     for device in host.devices()? {
         let Ok(id) = device.id() else {
@@ -346,6 +353,8 @@ pub struct Meters {
     pub blocks: AtomicU64,
     pub clipped: AtomicU64,
     pub stopped: AtomicBool,
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    jack_shutdown: AtomicBool,
     pub input_buffer: AtomicU32,
     pub output_buffer: AtomicU32,
     pub callback_peak_us: AtomicU32,
@@ -848,7 +857,7 @@ impl Drop for DspWorker {
 fn on_error(
     meters: Arc<Meters>,
     errors: mpsc::SyncSender<cpal::Error>,
-) -> impl FnMut(cpal::Error) + Send + 'static {
+) -> impl Fn(cpal::Error) + Send + Sync + 'static {
     move |error| match error.kind() {
         cpal::ErrorKind::Xrun => {
             meters.backend_xruns.fetch_add(1, Ordering::Relaxed);
@@ -918,8 +927,142 @@ macro_rules! dispatch {
 }
 pub(super) use dispatch;
 
+enum Streams {
+    Cpal {
+        _input: cpal::Stream,
+        _output: cpal::Stream,
+    },
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    Jack { _stream: jack_io::Stream },
+}
+
+struct CpalDevice {
+    device: cpal::Device,
+    config: cpal::StreamConfig,
+    format: cpal::SampleFormat,
+}
+
+impl CpalDevice {
+    fn open(
+        host: &cpal::Host,
+        name: &str,
+        input: bool,
+        channels: usize,
+        frames: u32,
+    ) -> Result<Self> {
+        let device = device(host, name, input)?;
+        let (config, format) = stream_config(&device, input, channels, frames)?;
+        Ok(Self {
+            device,
+            config,
+            format,
+        })
+    }
+
+    fn frames(&self, requested: u32) -> u32 {
+        match self.config.buffer_size {
+            cpal::BufferSize::Fixed(frames) => frames,
+            cpal::BufferSize::Default => requested,
+        }
+    }
+}
+
+enum StreamSetup {
+    Cpal {
+        input: CpalDevice,
+        output: CpalDevice,
+    },
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    Jack(jack_io::Setup),
+}
+
+impl StreamSetup {
+    fn open(route: &DeviceRoute<'_>) -> Result<Self> {
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        if route.host == cpal::HostId::Jack {
+            return Ok(Self::Jack(jack_io::Setup::open(route)?));
+        }
+        let host = cpal::host_from_id(route.host)?;
+        Ok(Self::Cpal {
+            input: CpalDevice::open(
+                &host,
+                route.input,
+                true,
+                route.input_channels,
+                route.buffer_frames,
+            )?,
+            output: CpalDevice::open(
+                &host,
+                route.output,
+                false,
+                route.output_channels,
+                route.buffer_frames,
+            )?,
+        })
+    }
+
+    fn frames(&self, requested: u32) -> usize {
+        let frames = match self {
+            Self::Cpal { input, output } => input.frames(requested).max(output.frames(requested)),
+            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+            Self::Jack(setup) => setup.frames(),
+        };
+        frames as usize
+    }
+
+    fn start(
+        self,
+        capture: Capture,
+        playback: Playback,
+        meters: &Arc<Meters>,
+        errors: mpsc::SyncSender<cpal::Error>,
+    ) -> Result<Streams> {
+        match self {
+            Self::Cpal { input, output } => {
+                let input = dispatch!(
+                    input.format,
+                    input_stream,
+                    &input.device,
+                    input.config,
+                    capture,
+                    errors.clone()
+                )?;
+                let output = dispatch!(
+                    output.format,
+                    output_stream,
+                    &output.device,
+                    output.config,
+                    playback,
+                    errors
+                )?;
+                meters
+                    .input_buffer
+                    .store(input.buffer_size().unwrap_or(0), Ordering::Relaxed);
+                meters
+                    .output_buffer
+                    .store(output.buffer_size().unwrap_or(0), Ordering::Relaxed);
+                input.play()?;
+                output.play()?;
+                Ok(Streams::Cpal {
+                    _input: input,
+                    _output: output,
+                })
+            }
+            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+            Self::Jack(setup) => Ok(Streams::Jack {
+                _stream: setup.start(
+                    capture,
+                    playback,
+                    meters,
+                    on_error(Arc::clone(meters), errors),
+                )?,
+            }),
+        }
+    }
+}
+
 pub struct Player {
-    streams: Option<(cpal::Stream, cpal::Stream)>,
+    streams: Option<Streams>,
     worker: Option<DspWorker>,
     analysis_worker: Option<crate::analysis::Worker>,
     errors: mpsc::Receiver<cpal::Error>,
@@ -940,25 +1083,12 @@ impl Player {
         controls: Arc<Controls>,
     ) -> Result<Self> {
         let route = config.route()?;
-        let host = cpal::host_from_id(route.host)?;
-        let input = device(&host, route.input, true)?;
-        let output = device(&host, route.output, false)?;
-        let (input_config, input_format) =
-            stream_config(&input, true, route.input_channels, route.buffer_frames)?;
-        let (output_config, output_format) =
-            stream_config(&output, false, route.output_channels, route.buffer_frames)?;
+        let setup = StreamSetup::open(&route)?;
         let monitor = Arc::new(Monitor::new(
             config.channel,
             latency_frames(config.latency_us) as usize,
         ));
-        let negotiated_frames = [&input_config, &output_config]
-            .iter()
-            .map(|c| match c.buffer_size {
-                cpal::BufferSize::Fixed(frames) => frames as usize,
-                cpal::BufferSize::Default => config.buffer_frames as usize,
-            })
-            .max()
-            .unwrap();
+        let negotiated_frames = setup.frames(route.buffer_frames);
         // Capacity accommodates callback changes without imposing queue delay.
         // Consumers discard stale data against much smaller monitoring budgets.
         let capacity = 2
@@ -1012,32 +1142,9 @@ impl Player {
         capture.wake = Some(wake.clone());
         playback.wake = Some(wake);
         let (errors_tx, errors) = mpsc::sync_channel(4);
-        let input_stream = dispatch!(
-            input_format,
-            input_stream,
-            &input,
-            input_config,
-            capture,
-            errors_tx.clone()
-        )?;
-        let output_stream = dispatch!(
-            output_format,
-            output_stream,
-            &output,
-            output_config,
-            playback,
-            errors_tx
-        )?;
-        meters
-            .input_buffer
-            .store(input_stream.buffer_size().unwrap_or(0), Ordering::Relaxed);
-        meters
-            .output_buffer
-            .store(output_stream.buffer_size().unwrap_or(0), Ordering::Relaxed);
-        input_stream.play()?;
-        output_stream.play()?;
+        let streams = setup.start(capture, playback, &meters, errors_tx)?;
         Ok(Self {
-            streams: Some((input_stream, output_stream)),
+            streams: Some(streams),
             worker: Some(worker),
             analysis_worker,
             errors,
@@ -1074,6 +1181,10 @@ impl Player {
         self.analysis_worker.take();
         match self.errors.try_recv() {
             Ok(error) => Err(format!("audio stopped: {error}").into()),
+            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+            Err(_) if self.meters.jack_shutdown.load(Ordering::Relaxed) => {
+                Err("audio stopped: JACK server shut down".into())
+            }
             Err(_) => Ok(()),
         }
     }

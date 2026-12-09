@@ -12,6 +12,8 @@ pub struct AudioPreferences {
     pub config: Config,
     pub input_db: f32,
     pub output_db: f32,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 impl Default for AudioPreferences {
@@ -20,6 +22,7 @@ impl Default for AudioPreferences {
             config: Config::default(),
             input_db: 0.0,
             output_db: -12.0,
+            muted: false,
         }
     }
 }
@@ -87,10 +90,18 @@ impl AudioSettings {
             config: config.clone(),
             input_db,
             output_db,
+            muted: self.saved.muted,
         };
     }
 
-    pub fn remember(&mut self, config: &Config, input_db: f32, output_db: f32, closing: bool) {
+    pub fn remember(
+        &mut self,
+        config: &Config,
+        input_db: f32,
+        output_db: f32,
+        muted: bool,
+        closing: bool,
+    ) {
         let mut changed = false;
         if *config != self.observed.config && config.validate().is_ok() {
             self.observed.config.clone_from(config);
@@ -105,6 +116,11 @@ impl AudioSettings {
         if output_db != self.observed.output_db {
             self.observed.output_db = output_db;
             self.saved.output_db = output_db;
+            changed = true;
+        }
+        if muted != self.observed.muted {
+            self.observed.muted = muted;
+            self.saved.muted = muted;
             changed = true;
         }
         self.dirty |= changed;
@@ -203,9 +219,9 @@ mod tests {
         };
         let mut invalid = base.clone();
         invalid.input.clear();
-        settings.remember(&invalid, 0.0, -12.0, false);
+        settings.remember(&invalid, 0.0, -12.0, false, false);
         assert!(!path.exists());
-        settings.remember(&base, 0.0, -12.0, false);
+        settings.remember(&base, 0.0, -12.0, false, false);
         let mut reopened = AudioSettings::open(Some(path.clone()));
         assert!(reopened.error.is_none());
         assert!(reopened.has_saved_routing());
@@ -213,11 +229,12 @@ mod tests {
         let mut overridden = base.clone();
         overridden.channel = 1;
         reopened.begin(&overridden, -2.0, -12.0);
-        reopened.remember(&overridden, -2.0, -9.0, false);
+        reopened.remember(&overridden, -2.0, -9.0, true, false);
         let saved = read(&path).unwrap().unwrap();
         assert!(saved.config == base);
         assert_eq!(saved.input_db, 0.0);
         assert_eq!(saved.output_db, -9.0);
+        assert!(saved.muted);
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
 
         fs::write(

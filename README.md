@@ -25,8 +25,11 @@ uses PulseAudio, including PipeWire's PulseAudio service.
 After installation, choose **Connect local audio** on toanwood.com. Allow the
 browser to open ToanWood Local if prompted, then choose **Pair local audio** to
 approve the connection the first time. The local UI is also available at
-`http://127.0.0.1:44100/`. The native server handles audio and stays running
-when you close the page.
+`http://127.0.0.1:44100/`. The native server stops 10 seconds after the last
+connected tab closes. **Connect local audio** starts it again when needed.
+
+Connected tabs share the rigs, audio settings, and selected rig on the local
+server.
 
 ## Rigs and captures
 

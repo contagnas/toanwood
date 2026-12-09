@@ -94,7 +94,7 @@ export async function findLocalServer(interactive = false, timeout = interactive
     const token = storedToken(origin);
     if (token) {
       try {
-        await request(nativeStateSchema, origin, "/state", { token });
+        await request(z.object({}), origin, "/session", { token });
         return { origin, token };
       } catch { /* Restore control through pairing. */ }
     }
@@ -174,12 +174,14 @@ const scanSchema = z.object({
 });
 export const nativeStateSchema = z.extend(levelsSchema, {
   config: configSchema, backend: z.nullable(z.string()), requested: z.boolean(), busy: z.boolean(), playing: z.boolean(),
+  workspace_revision: z.number(),
   error: z.nullable(z.string()), storage_error: z.nullable(z.string()), preset: z.number(), scene: z.number(),
   rigs: z.array(rigNameSchema), graph: graphSchema, graph_captures: z.record(z.string(), nativeCaptureSchema),
   meters: z.nullable(metersSchema), active_config: z.nullable(configSchema),
   analysis: analysisSchema, scan: scanSchema, active_rig: z.nullable(activeRigSchema), rig_revision: z.number(),
 });
-type NativeState = z.infer<typeof nativeStateSchema>;
+const snapshotSchema = z.extend(nativeStateSchema, { sequence: z.number() });
+type Snapshot = z.infer<typeof snapshotSchema>;
 type Device = z.infer<typeof deviceSchema>;
 const nativeSessionSchema = z.object({
   user: z.nullish(userSchema), busy: z.optional(z.boolean()), error: z.nullish(z.string()), tone_id: z.nullish(z.number()),
@@ -191,12 +193,15 @@ function normalizeSource(source: z.infer<typeof nativeSourceSchema> | null) {
   };
 }
 
-export function createNativeEngine({ origin, token }: PairedConnection, disconnected: (error: unknown) => void): NativeEngine {
+export function createNativeEngine(
+  { origin, token }: PairedConnection,
+  disconnected: (error: unknown) => void,
+): NativeEngine {
   const store = createStore<NativeEngineState>({
     kind: "native", busy: true, config: defaultConfig, status: "Connecting to local audio…", outputs: [],
     rigs: [], graph: directGraph(), graph_captures: {}, preset: 0, scene: 0, playing: false, outputSupported: false,
     levels: null, backends: [], scan: { running: false, status: null },
-    active_rig: null, active_config: null, rig_revision: undefined,
+    active_rig: null, active_config: null, rig_revision: undefined, workspace_revision: undefined,
   });
   const telemetry = createStore<NativeTelemetry>({ kind: "native", inputs: [], meters: null, analysis: null });
   let applied = "";
@@ -208,9 +213,10 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
   let inventoryPending = false;
   let scanning = false;
   let scanStatus: string | null = null;
-  let revision = 0;
-  let pending = 0;
-  let failures = 0;
+  let socket: WebSocket | undefined;
+  let streamGeneration = 0;
+  let latest: Snapshot | undefined;
+  let ready = false;
   let actions = Promise.resolve();
   type LevelsRequest = { value: LevelChanges; waiters: { resolve(): void; reject(error: unknown): void }[] };
   let nextLevels: LevelsRequest | undefined;
@@ -221,7 +227,7 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
     return peak > 0 ? Math.max(0, Math.min(1, 1 + 20 * Math.log10(peak) / 60)) : 0;
   }
 
-  function apply(state: NativeState, includeLevels = true) {
+  function apply(state: Snapshot) {
     const current = state.config;
     const reports = state.scan.reports.filter(report =>
       devices.some(device => device.id === report.device.id));
@@ -237,16 +243,16 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
       return { id: device.id, label: device.name, count: device.id === current.input ? current.input_channels : report?.channels || device.input_channels?.[0] || 2,
         levels, unavailable: Boolean(report?.error), counts: device.input_channels };
     });
-    const { input_db, output_db, muted, analysis, meters, scan: { running, status }, ...snapshot } = state;
+    const { sequence: _sequence, input_db, output_db, muted, analysis, meters, scan: { running, status }, ...snapshot } = state;
     telemetry.set({ inputs, analysis, meters });
     const next = {
-      ...snapshot, scan: { running, status }, rig_revision: state.rig_revision,
-      ...(includeLevels && { levels: { input_db, output_db, muted } }),
+      ...snapshot, scan: { running, status }, busy: !ready || state.busy,
+      levels: { input_db, output_db, muted },
       outputs: devices.filter(device => device.direction !== "Input"),
       outputSupported: true,
       graph_captures: Object.fromEntries(Object.entries(state.graph_captures).map(([id, capture]) =>
         [id, { ...capture, source: normalizeSource(capture.source) }])),
-      status: state.playing ? "" : state.busy ? "Opening native audio…" : "Local audio is idle.",
+      status: !ready ? "Connecting to local audio…" : state.playing ? "" : state.busy ? "Opening native audio…" : "Local audio is idle.",
     };
     const encoded = JSON.stringify(next);
     if (applied !== encoded) {
@@ -264,6 +270,7 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
       if (!finished) {
         devices = result.devices;
         store.set({ backends: result.backends, deviceError: "" });
+        if (latest) apply(latest);
       }
     } catch (error) {
       if (!finished) store.set({ deviceError: errorMessage(error) });
@@ -272,46 +279,89 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
     }
   }
 
-  async function poll() {
-    while (!finished) {
-      const before = revision;
-      try {
-        const state = await send(nativeStateSchema, "/state");
-        const name = state.backend ?? state.config.backend;
-        const scanEnded = !state.scan.running && (scanning ||
-          (state.scan.status !== null && state.scan.status !== scanStatus));
-        scanning = state.scan.running;
-        scanStatus = state.scan.status;
-        if (!inventoryPending && (inventoryBackend !== name || scanEnded || performance.now() - inventoryChecked >= 4000)) {
-          void refreshDevices(name);
+  function receive(state: Snapshot) {
+    if (finished || (latest && latest.sequence >= state.sequence)) return;
+    latest = state;
+    const name = state.backend ?? state.config.backend;
+    const scanEnded = !state.scan.running && (scanning ||
+      (state.scan.status !== null && state.scan.status !== scanStatus));
+    scanning = state.scan.running;
+    scanStatus = state.scan.status;
+    if (!inventoryPending && (inventoryBackend !== name || scanEnded || performance.now() - inventoryChecked >= 4000)) {
+      void refreshDevices(name);
+    }
+    apply(state);
+  }
+
+  function connectSocket(): Promise<Snapshot> {
+    return new Promise((resolve, reject) => {
+      abort.signal.throwIfAborted();
+      const url = new URL("/api/v1/events", origin);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      const connection = new WebSocket(url);
+      socket = connection;
+      streamGeneration++;
+      let receiving = false;
+      const fail = () => {
+        connection.close();
+        reject(new Error("Could not open the local audio state stream."));
+      };
+      const timeout = setTimeout(fail, 5000);
+      connection.onopen = () => connection.send(token);
+      connection.onmessage = (event: MessageEvent<unknown>) => {
+        if (typeof event.data !== "string") return fail();
+        try {
+          const data: unknown = JSON.parse(event.data);
+          const state = snapshotSchema.parse(data);
+          if (!receiving) {
+            clearTimeout(timeout);
+            receiving = true;
+            resolve(state);
+          }
+          receive(state);
+        } catch {
+          fail();
         }
-        if (!finished && pending === 0 && before === revision) apply(state);
-        failures = 0;
-      } catch (error) {
-        if (!abort.signal.aborted && ++failures >= 3) {
-          disconnected(error);
+      };
+      connection.onerror = fail;
+      connection.onclose = () => {
+        clearTimeout(timeout);
+        if (!receiving) reject(new Error("Could not open the local audio state stream."));
+        else if (socket === connection && ready && !finished) void reconnect();
+      };
+    });
+  }
+
+  async function reconnect() {
+    ready = false;
+    if (latest) apply(latest);
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await sleep(350 * (attempt + 1), abort.signal);
+        try {
+          // A restarted server can use the same pairing token and reset its sequence.
+          latest = undefined;
+          await connectSocket();
+          ready = true;
+          if (latest) apply(latest);
           return;
+        } catch (error) {
+          if (attempt === 2) throw error;
         }
       }
-      await sleep(225, abort.signal).catch(() => {});
+    } catch (error) {
+      if (!finished) disconnected(error);
     }
   }
 
   function change(path: string, options: RequestOptions, signal?: AbortSignal) {
-    revision++;
-    pending++;
-    const perform = async () => {
-      try {
-        if (signal?.aborted) return;
-        const state = await send(nativeStateSchema, path, options);
-        // Level changes use a separate lane and own those fields.
-        if (!finished) apply(state, false);
-      } finally {
-        revision++;
-        pending--;
-      }
-    };
-    const next = actions.catch(() => {}).then(perform);
+    const next = actions.catch(() => {}).then(async () => {
+      const combined = signal ? AbortSignal.any([abort.signal, signal]) : abort.signal;
+      combined.throwIfAborted();
+      const generation = streamGeneration;
+      const state = await send(snapshotSchema, path, { ...options, signal: combined });
+      if (generation === streamGeneration) receive(state);
+    });
     actions = next;
     return next;
   }
@@ -323,16 +373,12 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
         const { value, waiters } = nextLevels;
         nextLevels = undefined;
         try {
-          const { input_db, output_db, muted } = await send(nativeStateSchema, "/control", {
-            data: { action: "levels", ...value },
-          });
-          if (!finished) store.set({ levels: { input_db, output_db, muted } });
+          const generation = streamGeneration;
+          const state = await send(snapshotSchema, "/control", { data: { action: "levels", ...value } });
+          if (generation === streamGeneration) receive(state);
           for (const waiter of waiters) waiter.resolve();
         } catch (error) {
           for (const waiter of waiters) waiter.reject(error);
-        } finally {
-          revision++;
-          pending -= waiters.length;
         }
       }
     } finally {
@@ -342,8 +388,6 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
 
   function setLevels(value: LevelChanges) {
     if (!store.get().levels) return Promise.reject(new Error("Local audio is still connecting."));
-    revision++;
-    pending++;
     return new Promise<void>((resolve, reject) => {
       nextLevels ??= { value, waiters: [] };
       nextLevels.value = { ...nextLevels.value, ...value };
@@ -396,14 +440,22 @@ export function createNativeEngine({ origin, token }: PairedConnection, disconne
     kind: "native",
     store, catalog, telemetry,
     async start() {
-      const current = await send(nativeStateSchema, "/state");
-      apply(current);
-      if (!current.requested && !current.playing) await change("/control", { data: { action: "play" } });
-      void poll();
+      await connectSocket();
+      if (latest && !latest.requested && !latest.playing) {
+        await change("/control", { data: { action: "play" } });
+      }
+      if (finished) return;
+      if (socket?.readyState !== WebSocket.OPEN) {
+        await reconnect();
+        return;
+      }
+      ready = true;
+      if (latest) apply(latest);
     },
     close() {
       finished = true;
       abort.abort();
+      socket?.close();
     },
     control(data) { return data.action === "levels" ? setLevels(data) : change("/control", { data }); },
     nativeControl(data) { return change("/control", { data }); },
