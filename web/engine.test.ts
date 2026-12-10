@@ -77,7 +77,7 @@ await test("the worklet produces complete audio within each render call", async 
     module, graph: new TextEncoder().encode(JSON.stringify(graph)).buffer, captures: [], trim: 0, level: -12, mute: 0,
   } });
   await until(() => status.length > 0);
-  assert.deepEqual(status[0], { ready: true });
+  assert.deepEqual(status[0], { ready: true, latencyFrames: 0 });
   for (const quantum of [BLOCK, 2 * BLOCK, 4 * BLOCK, 8 * BLOCK]) {
     const source = Float32Array.from({ length: quantum }, (_, i) => (i + 1) / 4096);
     const left = new Float32Array(quantum);
@@ -154,9 +154,15 @@ const origin = "http://127.0.0.1:44100";
 const token = "a".repeat(64);
 const config = { ...defaultConfig };
 
+function browserRig(name: string, graph = directGraph()) {
+  return { name, graph, captures: {}, history: { current: "initial", revisions: [
+    { id: "initial", parent: null, label: "Initial rig", created_at: 1, graph, captures: {} },
+  ] } };
+}
+
 function state(channel = 0, muted = false, scanStatus: string | null = null) {
   return {
-    workspace_revision: 1,
+    workspace_sync: false, workspace_revision: 1, history: null,
     config: { ...config, channel }, backend: "default", requested: true, busy: false, playing: true,
     error: null, storage_error: null, input_db: 0, output_db: -12, muted, preset: 0, scene: 0,
     rigs: [{ name: "Rig 1", scenes: [] }],
@@ -258,6 +264,65 @@ await test("native tabs share streamed snapshots while device enumeration is pen
   await until(() => next.store.get().backends.includes("default"));
 });
 
+await test("connecting merges browser rigs into an existing server and mirrors subsequent edits", async t => {
+  const stream = nativeSockets(t, { ...state(), workspace_sync: true });
+  let uploads = 0;
+  let downloads = 0;
+  let revision = 2;
+  const saves: string[][] = [];
+  t.mock.method(globalThis, "fetch", async (input: string, options?: RequestInit) => {
+    const endpoint = new URL(input);
+    if (endpoint.pathname === "/api/v1/devices") return Response.json({ backends: [], devices: [] });
+    assert.equal(endpoint.pathname, "/api/v1/workspace");
+    assert.equal(endpoint.search, "");
+    if (options?.method === "POST") {
+      assert(options.body instanceof Blob);
+      const prefix = new DataView(await options.body.slice(0, 4).arrayBuffer());
+      assert.deepEqual(JSON.parse(await options.body.slice(4, 4 + prefix.getUint32(0, true)).text()), {
+        rigs: [browserRig("Browser rig")], files: [],
+      });
+      uploads++;
+    } else {
+      assert.equal(options?.method, "GET");
+      downloads++;
+    }
+    const manifest = new TextEncoder().encode(JSON.stringify({
+      revision, preset: 0, scene: 0, files: [],
+      rigs: ["Local rig", "Browser rig", ...(revision > 2 ? ["New native rig"] : [])].map(name => ({
+        name, graph: directGraph(), captures: {},
+        baseline: { server: "server", id: name, name, scene: 0, digest: "hash", revision: name },
+        history: { current: name, revisions: [{ id: name, parent: null, label: "Initial rig",
+          created_at: 0, graph: directGraph(), captures: {} }] },
+      })),
+    }));
+    const header = new ArrayBuffer(4);
+    new DataView(header).setUint32(0, manifest.byteLength, true);
+    return new Response(new Blob([header, manifest]));
+  });
+  const engine = createNativeEngine({ origin, token }, error => assert.fail(String(error)), {
+    read: () => Promise.resolve({ preset: 0, rigs: [browserRig("Browser rig")], storageVersion: "browser-version" }),
+    save: (workspace, expected) => {
+      assert.equal(expected, saves.length ? "2" : "browser-version");
+      saves.push(workspace.rigs.map(rig => rig.name));
+      return Promise.resolve(String(revision));
+    },
+  });
+  t.after(() => engine.close());
+  await engine.start();
+  await until(() => saves.length === 1);
+  assert.equal(uploads, 1);
+  assert.equal(downloads, 0);
+  assert.deepEqual(saves[0], ["Local rig", "Browser rig"]);
+  stream.broadcast(stream.snapshot({ ...state(), workspace_sync: true, workspace_revision: revision }));
+  assert.equal(downloads, 0);
+  revision++;
+  stream.broadcast(stream.snapshot({ ...state(), workspace_sync: true, workspace_revision: revision }));
+  await until(() => saves.length === 2);
+  assert.equal(uploads, 1);
+  assert.equal(downloads, 1);
+  assert.deepEqual(saves[1], ["Local rig", "Browser rig", "New native rig"]);
+});
+
 await test("stale snapshots are ignored and mute bypasses a capture download", async t => {
   const stream = nativeSockets(t);
   const old = stream.snapshot(state());
@@ -339,6 +404,53 @@ function addTestAmp() {
   return graph;
 }
 
+await test("undo retains an alternate capture branch after a subsequent edit and reload", async t => {
+  setupBrowser();
+  let saved: BrowserWorkspace | undefined;
+  const storage = {
+    load: () => Promise.resolve(saved ?? { preset: 0, rigs: [browserRig("Rig 1", addTestAmp())] }),
+    save: (rig: BrowserWorkspace) => { saved = rig; return Promise.resolve(); },
+  };
+  const engine = createBrowserEngine(storage);
+  t.after(() => engine.close());
+  await engine.start();
+  const current = () => {
+    const history = engine.store.get().history;
+    assert(history);
+    return history.current;
+  };
+  const initial = current();
+  const withAmpPosition = (x: number) => {
+    const graph = engine.store.get().graph;
+    return { ...graph, nodes: graph.nodes.map(node => node.id === ampTarget.node ? { ...node, position: { x, y: 80 } } : node) };
+  };
+  await engine.control({ ...ampTarget, action: "graph", graph: withAmpPosition(40) });
+  assert.equal(current(), initial);
+  assert.equal(engine.store.get().history?.revisions.length, 1);
+  await engine.importFile(1, new File(["first"], "First.nam"), ampTarget);
+  const first = current();
+  await engine.importFile(1, new File(["second"], "Second.nam"), ampTarget);
+  const second = current();
+  await engine.control({ ...ampTarget, action: "graph", graph: withAmpPosition(100) });
+  assert.equal(current(), second);
+  await engine.control({ ...ampTarget, action: "checkout", revision: first });
+  assert.equal(engine.store.get().graph_captures[ampTarget.node]?.name, "First.nam");
+  assert.equal(engine.store.get().graph.nodes.find(node => node.id === ampTarget.node)?.position?.x, 100);
+  await engine.importFile(1, new File(["other"], "Other.nam"), ampTarget);
+  const other = current();
+  await engine.close();
+
+  const reloaded = createBrowserEngine(storage);
+  t.after(() => reloaded.close());
+  await reloaded.start();
+  const history = reloaded.store.get().history;
+  assert.equal(history?.current, other);
+  assert(history?.revisions.every(entry => entry.created_at > 0));
+  assert.deepEqual(history?.revisions.filter(entry => entry.parent === first).map(entry => entry.id), [second, other]);
+  await reloaded.control({ ...ampTarget, action: "checkout", revision: second });
+  assert.equal(reloaded.store.get().graph_captures[ampTarget.node]?.name, "Second.nam");
+});
+
 await test("a delayed browser audition cannot replace a manual import and save failure is visible", async t => {
   setupBrowser(new Map([["toanwood.tone3000", JSON.stringify({
     access_token: "access", refresh_token: "refresh", expires_in: 120, expiresAt: Date.now() + 120000,
@@ -352,7 +464,7 @@ await test("a delayed browser audition cannot replace a manual import and save f
   let saved: BrowserWorkspace | undefined;
   let allowSave = false;
   const storage = {
-    load: () => Promise.resolve(saved ?? { preset: 0, rigs: [{ name: "Rig 1", graph: directGraph(), captures: {} }] }),
+    load: () => Promise.resolve(saved ?? { preset: 0, rigs: [browserRig("Rig 1")] }),
     save: (rig: BrowserWorkspace) => {
       if (!allowSave) return Promise.reject(new Error("Storage quota reached."));
       saved = rig;
@@ -395,7 +507,7 @@ await test("switching a browser variant preserves the selected effect and NAM si
   let saved: BrowserWorkspace | undefined;
   t.mock.method(globalThis, "fetch", () => Promise.resolve(new Response(modelBytes)));
   const storage = {
-    load: () => Promise.resolve(saved ?? { preset: 0, rigs: [{ name: "Rig 1", graph: directGraph(), captures: {} }] }),
+    load: () => Promise.resolve(saved ?? { preset: 0, rigs: [browserRig("Rig 1")] }),
     save: (rig: BrowserWorkspace) => { saved = rig; return Promise.resolve(); },
   };
   const engine = createBrowserEngine(storage);
@@ -421,7 +533,7 @@ await test("a starter variant import saves its identity and keeps the NAM size",
   const target = ampTarget;
   let saved: BrowserWorkspace | undefined;
   const storage = {
-    load: () => Promise.resolve(saved ?? { preset: 0, rigs: [{ name: "Rig 1", graph: directGraph(), captures: {} }] }),
+    load: () => Promise.resolve(saved ?? { preset: 0, rigs: [browserRig("Rig 1")] }),
     save: (rig: BrowserWorkspace) => { saved = rig; return Promise.resolve(); },
   };
   const engine = createBrowserEngine(storage);

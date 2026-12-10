@@ -14,6 +14,7 @@ import { BLOCK, type WorkletOptions } from "./worklet-types.ts";
 interface Voice {
   node: AudioWorkletNode;
   gain: GainNode;
+  warmup: number;
 }
 
 interface AudioResources {
@@ -51,16 +52,16 @@ function getModule() {
 
 function waitForGraph(node: AudioWorkletNode, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  return new Promise<void>((resolve, reject) => {
+  return new Promise<number>((resolve, reject) => {
     const timer = setTimeout(() => finish(new Error("The browser audio engine timed out while loading the rig.")), 15000);
     const cancel = () => finish(new Error("The rig change was canceled."));
-    function finish(error?: Error) {
+    function finish(result: number | Error) {
       clearTimeout(timer);
       signal?.removeEventListener("abort", cancel);
       node.onprocessorerror = null;
       node.port.onmessage = null;
-      if (error) reject(error);
-      else resolve();
+      if (typeof result === "number") resolve(result);
+      else reject(result);
     }
     signal?.addEventListener("abort", cancel, { once: true });
     node.onprocessorerror = () => finish(new Error("The browser audio engine stopped while loading the rig."));
@@ -68,21 +69,21 @@ function waitForGraph(node: AudioWorkletNode, signal?: AbortSignal) {
       const status = workletStatusSchema.safeParse(data);
       if (!status.success) finish(new Error("The browser sent an invalid audio graph status."));
       else if ("error" in status.data) finish(new Error(status.data.error));
-      else finish();
+      else finish(status.data.latencyFrames);
     };
   });
 }
 
-function fade(audio: RoutedAudio, voice: Voice, from: number, to: number) {
+function fade(audio: RoutedAudio, voice: Voice, from: number, to: number, delay = 0) {
   const gain = voice.gain.gain;
   const now = audio.context.currentTime;
   gain.cancelScheduledValues(now);
-  gain.setValueAtTime(from, now);
-  gain.linearRampToValueAtTime(to, now + CROSSFADE_SECONDS);
+  gain.setValueAtTime(from, now + delay);
+  gain.linearRampToValueAtTime(to, now + delay + CROSSFADE_SECONDS);
 }
 
-function afterFade() {
-  return new Promise<void>(resolve => setTimeout(resolve, CROSSFADE_SECONDS * 1000 + 20));
+function afterFade(delay = 0) {
+  return new Promise<void>(resolve => setTimeout(resolve, (delay + CROSSFADE_SECONDS) * 1000 + 20));
 }
 
 function disconnectVoice(audio: AudioResources & { bus?: GainNode | undefined }, voice: Voice) {
@@ -124,7 +125,7 @@ function diagnostics({ context, input, config }: Playback): BrowserDiagnostics {
 }
 
 const settingsSchema = z.extend(z.partial(configSchema), {
-  trim: z.optional(z.number()), level: z.optional(z.number()),
+  trim: z.optional(z.number()), level: z.optional(z.number()), muted: z.optional(z.boolean()),
   buffer: z.optional(z.enum(["128", "256", "default"])),
 });
 const buffers = { "128": 128, "256": 256, default: 0 };
@@ -155,21 +156,30 @@ async function starterWorkspace(): Promise<BrowserWorkspace> {
   const graph = directGraph();
   graph.nodes.push({ id: amp, type: "nam", label: name, enabled: true, params: {} });
   graph.edges = [wire(INPUT, amp), wire(amp, OUTPUT)];
-  return { preset: 0, rigs: [{ name, graph, captures: { [amp]: { name, file, size: null } } }] };
+  return { preset: 0, rigs: [newBrowserRig(name, graph, { [amp]: { name, file, size: null } })] };
+}
+
+function newBrowserRig(name: string, graph: BrowserRig["graph"], captures: BrowserRig["captures"] = {}): BrowserRig {
+  const id = crypto.randomUUID();
+  return { name, graph, captures, history: { current: id, revisions: [
+    { id, parent: null, label: "Initial rig", created_at: Date.now(), graph, captures },
+  ] } };
+}
+
+function differentCaptures(previous: BrowserRig["captures"], next: BrowserRig["captures"]) {
+  return Object.keys(previous).length !== Object.keys(next).length
+    || Object.entries(next).some(([node, capture]) => previous[node]?.file !== capture.file);
 }
 
 export function createBrowserEngine(
-  storage: { load: typeof loadRig; save: typeof saveRig } = { load: loadRig, save: saveRig },
+  storage: { load: () => Promise<BrowserWorkspace | undefined>; save: typeof saveRig } = { load: loadRig, save: saveRig },
 ): BrowserEngine {
   let settings: z.infer<typeof settingsSchema> = {};
   let settingsError: string | null = null;
   let rigError: string | null = null;
   try {
-    const saved = localStorage.getItem(storageKey);
-    if (saved !== null) {
-      const value: unknown = JSON.parse(saved);
-      settings = settingsSchema.parse(value);
-    }
+    const raw = localStorage.getItem(storageKey);
+    if (raw !== null) settings = settingsSchema.parse(JSON.parse(raw));
   } catch (error) {
     settingsError = `Could not read audio settings. ${errorMessage(error)}`;
   }
@@ -179,7 +189,7 @@ export function createBrowserEngine(
     channel: settings.channel !== undefined && Number.isInteger(settings.channel) ? Math.min(31, Math.max(0, settings.channel)) : 0,
     buffer_frames: buffers[settings.buffer ?? "128"],
   };
-  const initial: BrowserRig = { name: "Rig 1", graph: directGraph(), captures: {} };
+  const initial = newBrowserRig("Rig 1", directGraph());
   let workspace: BrowserWorkspace = { preset: 0, rigs: [initial] };
   function activeRig(state = workspace) {
     const active = state.rigs[state.preset];
@@ -187,7 +197,7 @@ export function createBrowserEngine(
     return active;
   }
   const store = createStore<BrowserEngineState>({
-    kind: "browser", config, levels: { input_db: settings.trim ?? 0, output_db: settings.level ?? -12, muted: false },
+    kind: "browser", config, levels: { input_db: settings.trim ?? 0, output_db: settings.level ?? -12, muted: settings.muted ?? false },
     rigs: [{ name: initial.name, scenes: [] }], preset: 0, scene: 0, graph: initial.graph, graph_captures: {},
     busy: true, playing: false, status: "Opening audio…", outputs: [],
     storage_error: settingsError,
@@ -218,14 +228,15 @@ export function createBrowserEngine(
     store.set({
       preset: workspace.preset, graph: rig.graph, graph_captures: captures,
       rigs: workspace.rigs.map(({ name }) => ({ name, scenes: [] })),
+      history: rig.history,
     });
   }
 
   function saveSettings() {
-    const { config: route, levels: { input_db: trim, output_db: level } } = store.get();
+    const { config: route, levels: { input_db: trim, output_db: level, muted } } = store.get();
     try {
       localStorage.setItem(storageKey, JSON.stringify({
-        ...route, trim, level, buffer: route.buffer_frames ? String(route.buffer_frames) : "default",
+        ...route, trim, level, muted, buffer: route.buffer_frames ? String(route.buffer_frames) : "default",
       }));
       settingsError = null;
     } catch (error) {
@@ -280,9 +291,10 @@ export function createBrowserEngine(
       processorOptions, parameterData,
     });
     try {
-      await waitForGraph(node, signal);
+      const frames = await waitForGraph(node, signal);
       setLevels(node);
-      return { node, gain: audio.context.createGain() };
+      const warmup = frames ? (frames + BLOCK) / SAMPLE_RATE : 0;
+      return { node, gain: audio.context.createGain(), warmup };
     } catch (error) {
       node.port.postMessage("dispose");
       node.port.close();
@@ -351,7 +363,7 @@ export function createBrowserEngine(
   function activate(audio: Playback) {
     session = audio;
     setLevels(audio.voice.node);
-    fade(audio, audio.voice, 0, 1);
+    fade(audio, audio.voice, 0, 1, audio.voice.warmup);
     store.set({ config: audio.config, playing: true, status: "" });
     telemetry.set({ diagnostics: diagnostics(audio) });
     meters.setPlayback(audio.config.input, audio.input);
@@ -464,9 +476,9 @@ export function createBrowserEngine(
       const previous = audio.voice;
       attachVoice(audio, voice, 0);
       audio.voice = voice;
-      fade(audio, previous, 1, 0);
-      fade(audio, voice, 0, 1);
-      await afterFade();
+      fade(audio, previous, 1, 0, voice.warmup);
+      fade(audio, voice, 0, 1, voice.warmup);
+      await afterFade(voice.warmup);
       disconnectVoice(audio, previous);
     }
     workspace = next;
@@ -474,7 +486,15 @@ export function createBrowserEngine(
     if (!closed) publishRig();
   }
 
-  function changeRig(next: BrowserRig, graphChanged: boolean, signal?: AbortSignal) {
+  function changeRig(next: BrowserRig, graphChanged: boolean, signal?: AbortSignal, label = "Graph edited") {
+    const previous = activeRig();
+    const history = previous.history;
+    if (graphChanged || differentCaptures(previous.captures, next.captures)) {
+      const id = crypto.randomUUID();
+      next = { ...next, history: { current: id, revisions: [...history.revisions, {
+        id, parent: history.current, label, created_at: Date.now(), graph: next.graph, captures: next.captures,
+      }] } };
+    }
     const rigs = workspace.rigs.with(workspace.preset, next);
     return changeWorkspace({ ...workspace, rigs }, graphChanged, signal);
   }
@@ -511,7 +531,7 @@ export function createBrowserEngine(
       const params = { ...node.params };
       if (!keepSettings || !model.size) delete params.namSize;
       const graph = { ...destination, nodes: destination.nodes.map(n => n.id === node.id ? { ...n, params } : n) };
-      await changeRig({ ...rig, captures, graph }, true, signal);
+      await changeRig({ ...rig, captures, graph }, true, signal, "Capture changed");
     });
   }
 
@@ -583,7 +603,7 @@ export function createBrowserEngine(
           const base = `${source.name} copy`;
           let name = base, number = 2;
           while (workspace.rigs.some(rig => rig.name.toLowerCase() === name.toLowerCase())) name = `${base} ${number++}`;
-          const rigs = [...workspace.rigs, { ...source, name }];
+          const rigs = [...workspace.rigs, newBrowserRig(name, source.graph, source.captures)];
           return changeWorkspace({ rigs, preset: rigs.length - 1 }, action.preset !== workspace.preset);
         }); break;
         case "rename": await edit(() => {
@@ -601,6 +621,25 @@ export function createBrowserEngine(
             action.graph.nodes.some(node => node.id === id && rig.graph.nodes.some(old => old.id === id && old.type === node.type))));
           if (changed) rigGeneration++;
           return changeRig({ ...rig, graph: action.graph, captures }, changed);
+        }); break;
+        case "checkout": await edit(async () => {
+          checkTarget(action);
+          const rig = activeRig();
+          const history = rig.history;
+          const revision = history.revisions.find(entry => entry.id === action.revision);
+          if (!revision) throw new Error("That rig revision is unavailable.");
+          if (history.current === revision.id) return;
+          const current = new Map(rig.graph.nodes.map(node => [node.id, node]));
+          const graph = { ...revision.graph, nodes: revision.graph.nodes.map(node => {
+            const live = current.get(node.id);
+            return live?.type === node.type ? { ...node, position: live.position } : node;
+          }) };
+          const changed = audioGraphKey(rig.graph) !== audioGraphKey(graph)
+            || differentCaptures(rig.captures, revision.captures);
+          if (changed) rigGeneration++;
+          const next = { ...rig, graph, captures: revision.captures,
+            history: { ...history, current: revision.id } };
+          return changeWorkspace({ ...workspace, rigs: workspace.rigs.with(workspace.preset, next) }, changed);
         }); break;
       }
     },

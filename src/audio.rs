@@ -554,6 +554,7 @@ struct Processor {
     graph: Graph,
     last_output: [f32; 2],
     transition: Option<[f32; 2]>,
+    preparing: Option<GraphUpdate>,
     queue: HeapCons<f32>,
     output: HeapProd<[f32; 2]>,
     controls: Arc<Controls>,
@@ -563,6 +564,11 @@ struct Processor {
     input_gain: f32,
 }
 impl Processor {
+    fn install_graph(&mut self, update: GraphUpdate) {
+        let old = std::mem::replace(&mut self.graph, update.graph);
+        let _ = update.retired.send(old);
+    }
+
     fn step(&mut self) -> bool {
         if self.meters.stopped.load(Ordering::Relaxed) {
             return false;
@@ -620,6 +626,22 @@ impl Processor {
                 for ch in 0..2 {
                     frame[ch] = previous[ch] + (frame[ch] - previous[ch]) * blend;
                 }
+            }
+        }
+        if let Some(next) = &mut self.preparing {
+            let mut incoming = [[0.0; 2]; BLOCK];
+            next.graph.process_mono(&raw, &mut incoming);
+            if next.warmup == 0 {
+                for (i, (frame, replacement)) in processed.iter_mut().zip(incoming).enumerate() {
+                    let blend = (i + 1) as f32 / BLOCK as f32;
+                    for ch in 0..2 {
+                        frame[ch] += (replacement[ch] - frame[ch]) * blend;
+                    }
+                }
+                let next = self.preparing.take().unwrap();
+                self.install_graph(next);
+            } else {
+                next.warmup = next.warmup.saturating_sub(BLOCK);
             }
         }
         self.last_output = processed[BLOCK - 1];
@@ -771,6 +793,8 @@ impl Playback {
 struct GraphUpdate {
     graph: Graph,
     retired: mpsc::SyncSender<Graph>,
+    warmup: usize,
+    deadline: Instant,
 }
 
 #[cfg(target_os = "linux")]
@@ -811,17 +835,28 @@ impl DspWorker {
                 }
                 let _guard = StopOnDrop(Arc::clone(&processor.meters));
                 while !processor.meters.stopped.load(Ordering::Relaxed) {
-                    if let Ok(GraphUpdate { graph, retired }) = pending.try_recv() {
+                    if let Ok(update) = pending.try_recv() {
+                        processor.preparing = Some(update);
+                    }
+                    if processor.preparing.as_ref().is_some_and(|next| {
+                        next.graph.latency_frames() == 0 || Instant::now() >= next.deadline
+                    }) {
                         if processor.transition.is_none() {
                             processor.transition = Some(processor.last_output);
                         }
-                        let old = std::mem::replace(&mut processor.graph, graph);
-                        let _ = retired.send(old);
+                        let next = processor.preparing.take().unwrap();
+                        processor.install_graph(next);
                     }
                     // unpark's token survives a notification just before park,
                     // so checking the queues and then parking cannot lose a wake.
                     if !processor.step() {
-                        thread::park();
+                        if let Some(next) = &processor.preparing {
+                            thread::park_timeout(
+                                next.deadline.saturating_duration_since(Instant::now()),
+                            );
+                        } else {
+                            thread::park();
+                        }
                     }
                 }
             })?;
@@ -1114,6 +1149,7 @@ impl Player {
             graph,
             last_output: [0.0; 2],
             transition: None,
+            preparing: None,
             queue: consumer,
             output: processed,
             controls: Arc::clone(&controls),
@@ -1163,10 +1199,18 @@ impl Player {
     }
     pub fn replace_graph(&self, graph: Graph) -> Result<()> {
         let (retired, old) = mpsc::sync_channel(1);
+        let warmup = graph.latency_frames();
+        let deadline = Instant::now()
+            + Duration::from_secs_f64(0.1 + 2.0 * warmup as f64 / f64::from(SAMPLE_RATE));
         self.worker
             .as_ref()
             .ok_or("Audio DSP worker stopped")?
-            .update(GraphUpdate { graph, retired })?;
+            .update(GraphUpdate {
+                graph,
+                retired,
+                warmup,
+                deadline,
+            })?;
         // Retire the old graph on the control thread.
         drop(old.recv().map_err(|_| "Audio DSP worker stopped")?);
         Ok(())
@@ -1249,6 +1293,7 @@ mod tests {
                 graph,
                 last_output: [0.0; 2],
                 transition: None,
+                preparing: None,
                 queue: consumer,
                 output: processed,
                 controls: Arc::clone(&controls),
@@ -1269,6 +1314,38 @@ mod tests {
                 wake: None,
             },
         )
+    }
+
+    #[test]
+    fn pitch_shifter_swap_keeps_live_audio_until_the_new_graph_has_input() {
+        let (mut capture, mut processor, mut playback) = adapter(0);
+        let library = Library::workspace();
+        let signal = SignalGraph::chain([Node::new(
+            "pitch",
+            "pitch_shift",
+            "Pitch Shifter",
+            &[("octaves", -1.0)],
+        )]);
+        let graph = Graph::new_mono_input(&signal, &library).unwrap();
+        let warmup = graph.latency_frames();
+        let (retired, old) = mpsc::sync_channel(1);
+        processor.preparing = Some(GraphUpdate {
+            graph,
+            retired,
+            warmup,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        let mut block = [[0.0; 2]; BLOCK];
+        for _ in 0..warmup.div_ceil(BLOCK) {
+            capture.write(&[0.25; BLOCK * 2]);
+            assert!(processor.step());
+            assert_eq!(playback.queue.pop_slice(&mut block), BLOCK);
+            assert_eq!(block, [[0.25; 2]; BLOCK]);
+            assert!(matches!(old.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+        capture.write(&[0.25; BLOCK * 2]);
+        assert!(processor.step());
+        assert!(old.try_recv().is_ok());
     }
     #[test]
     #[ignore = "manual callback measurement, not a timing-sensitive correctness test"]

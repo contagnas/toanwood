@@ -12,7 +12,6 @@ pub struct AudioPreferences {
     pub config: Config,
     pub input_db: f32,
     pub output_db: f32,
-    #[serde(default)]
     pub muted: bool,
 }
 

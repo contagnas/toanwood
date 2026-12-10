@@ -146,5 +146,7 @@
   },
   "scene": 0,
   "storage_error": null,
-  "workspace_revision": 3
+  "history": null,
+  "workspace_revision": 3,
+  "workspace_sync": false
 }

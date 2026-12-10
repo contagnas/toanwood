@@ -157,9 +157,26 @@ pub struct Preset {
     pub scenes: Vec<Scene>,
     #[serde(default)]
     pub graph: SignalGraph,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub histories: HashMap<usize, RigHistory>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+pub struct RigHistory {
+    pub current: String,
+    pub revisions: Vec<RigRevision>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct RigRevision {
+    pub id: String,
+    pub parent: Option<String>,
+    pub label: String,
+    pub created_at: u64,
+    pub graph: SignalGraph,
+}
+
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct CaptureSource {
     pub provider: String,
     pub tone_id: u64,
@@ -172,7 +189,7 @@ pub struct CaptureSource {
     pub model: Option<SourceModel>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct SourceModel {
     pub id: u64,
     pub name: String,
@@ -373,6 +390,7 @@ impl Library {
 
                 scenes: Vec::new(),
                 graph: SignalGraph::chain([]),
+                histories: HashMap::new(),
             });
             self.edit_revision += 1;
             return index;
@@ -400,6 +418,7 @@ impl Library {
             }
         }
         // Captures are immutable. Replacing one updates only the edited node's reference.
+        copy.histories.clear();
         let index = self.presets.len();
         self.presets.push(copy);
         self.edit_revision += 1;
@@ -464,13 +483,14 @@ impl Library {
             });
         }
         archive.start_file("presets.json", options)?;
-        serde_json::to_writer(
-            &mut archive,
-            &Manifest {
-                presets: &self.presets,
-                resources,
-            },
-        )?;
+        let manifest = serde_json::to_vec(&Manifest {
+            presets: &self.presets,
+            resources,
+        })?;
+        if manifest.len() as u64 > MAX_ENTRY {
+            return Err("The rig history exceeds the workspace metadata limit".into());
+        }
+        archive.write_all(&manifest)?;
         archive.start_file("workspace.json", options)?;
         serde_json::to_writer(&mut archive, state)?;
         archive.finish()?;
@@ -536,6 +556,17 @@ impl Library {
                 return id;
             }
         }
+    }
+
+    fn store_capture_resource(&mut self, resource: CaptureResource) -> String {
+        if let Some((id, _)) = self.resources.iter().find(|(_, existing)| {
+            existing.source == resource.source && existing.bytes == resource.bytes
+        }) {
+            return id.clone();
+        }
+        let id = self.capture_id();
+        self.resources.insert(id.clone(), resource);
+        id
     }
 
     pub fn from_nam(import: NamImport) -> Result<Self> {
@@ -613,11 +644,103 @@ impl Library {
         self.edit_revision += 1;
     }
 
+    pub fn history(&self, preset: usize, scene: usize) -> Option<&RigHistory> {
+        self.presets.get(preset)?.histories.get(&scene)
+    }
+
+    pub fn record_revision(
+        &mut self,
+        preset: usize,
+        scene: usize,
+        id: String,
+        label: &str,
+    ) -> Result<()> {
+        let graph = self.graph(preset, scene)?.clone();
+        let history = self.presets[preset]
+            .histories
+            .entry(scene)
+            .or_insert_with(|| RigHistory {
+                current: String::new(),
+                revisions: Vec::new(),
+            });
+        if history
+            .revisions
+            .iter()
+            .any(|entry| entry.id == history.current && entry.graph.same_audio(&graph))
+        {
+            return Ok(());
+        }
+        let parent = (!history.current.is_empty()).then(|| history.current.clone());
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            .try_into()?;
+        history.current = id.clone();
+        history.revisions.push(RigRevision {
+            id,
+            parent,
+            label: label.into(),
+            created_at,
+            graph,
+        });
+        self.edit_revision += 1;
+        Ok(())
+    }
+
+    pub fn checkout_revision(&mut self, preset: usize, scene: usize, id: &str) -> Result<bool> {
+        let history = self
+            .history(preset, scene)
+            .ok_or("This rig has no history")?;
+        if history.current == id {
+            return Ok(false);
+        }
+        let mut graph = history
+            .revisions
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or("That rig revision is unavailable")?
+            .graph
+            .clone();
+        let current = self.graph(preset, scene)?;
+        let changed = !current.same_audio(&graph);
+        let positions: HashMap<_, _> = current
+            .nodes
+            .iter()
+            .map(|node| ((node.id.as_str(), node.kind.as_str()), node.position))
+            .collect();
+        for node in &mut graph.nodes {
+            if let Some(position) = positions.get(&(node.id.as_str(), node.kind.as_str())) {
+                node.position = *position;
+            }
+        }
+        if changed {
+            crate::graph::Graph::new_mono_input(&graph, self)?;
+        }
+        *self.graph_mut(preset, scene)? = graph;
+        self.presets[preset]
+            .histories
+            .get_mut(&scene)
+            .unwrap()
+            .current = id.into();
+        if changed {
+            self.graph_changed(preset, scene);
+        } else {
+            self.edit_revision += 1;
+        }
+        Ok(changed)
+    }
+
     fn prune_captures(&mut self) {
         let used: std::collections::HashSet<_> = self
             .presets
             .iter()
-            .flat_map(|p| std::iter::once(&p.graph).chain(p.scenes.iter().map(|s| &s.graph)))
+            .flat_map(|p| {
+                std::iter::once(&p.graph)
+                    .chain(p.scenes.iter().map(|s| &s.graph))
+                    .chain(p.histories.values().flat_map(|history| {
+                        history.revisions.iter().map(|revision| &revision.graph)
+                    }))
+            })
             .flat_map(|g| g.nodes.iter().flat_map(|n| &n.resources))
             .map(|r| r.id.as_str())
             .collect();
@@ -706,7 +829,7 @@ impl Library {
             ),
             _ => return Err("The capture does not match this effect".into()),
         };
-        let id = self.capture_id();
+        let id = self.store_capture_resource(resource);
         let node = self
             .graph_mut(preset, scene)?
             .nodes
@@ -717,8 +840,7 @@ impl Library {
             node.params.remove(NAM_SIZE_PARAM);
         }
         node.label = name;
-        node.resources = vec![ResourceRef { id: id.clone() }];
-        self.resources.insert(id, resource);
+        node.resources = vec![ResourceRef { id }];
         self.prune_captures();
         self.graph_changed(preset, scene);
         Ok(())
@@ -729,6 +851,116 @@ impl Library {
             .get(id)
             .map(|resource| resource.bytes.as_ref())
             .ok_or_else(|| format!("missing embedded resource {id}").into())
+    }
+
+    pub fn import_revision_capture(
+        &mut self,
+        capture: CaptureImport,
+        source: Option<CaptureSource>,
+    ) -> ResourceRef {
+        let resource = match capture {
+            CaptureImport::Nam(model) => CaptureResource {
+                bytes: model.bytes,
+                prepared: Arc::new(OnceLock::from(Ok(model.prepared))),
+                source,
+            },
+            CaptureImport::Ir(ir) => CaptureResource {
+                bytes: ir.bytes,
+                prepared: Arc::default(),
+                source,
+            },
+        };
+        ResourceRef {
+            id: self.store_capture_resource(resource),
+        }
+    }
+
+    pub fn restore_imported_rig(
+        &mut self,
+        preset: usize,
+        graph: SignalGraph,
+        history: RigHistory,
+    ) -> Result<()> {
+        crate::graph::Graph::new_mono_input(&graph, self)?;
+        *self.graph_mut(preset, 0)? = graph;
+        self.presets[preset].histories.insert(0, history);
+        self.graph_changed(preset, 0);
+        Ok(())
+    }
+
+    /// Copy a graph and its captures from a separately loaded workspace.
+    pub fn merge_rig(
+        &mut self,
+        source: &Self,
+        preset: usize,
+        target: Option<(usize, usize)>,
+        name: &str,
+        use_incoming_head: bool,
+    ) -> Result<()> {
+        let mut incoming = source
+            .history(preset, 0)
+            .ok_or("The imported rig history is missing")?
+            .clone();
+        let mut graph = source.graph(preset, 0)?.clone();
+        let was_new = target.is_none();
+        let (preset, scene) = target.unwrap_or_else(|| (self.new_rig(), 0));
+        self.rename_rig(preset, name)?;
+        let previous = self.history(preset, scene);
+        let present: std::collections::HashSet<_> = previous
+            .into_iter()
+            .flat_map(|history| history.revisions.iter().map(|entry| entry.id.as_str()))
+            .collect();
+        let incoming_head = incoming.current.clone();
+        incoming
+            .revisions
+            .retain(|entry| !present.contains(entry.id.as_str()));
+        let take_graph = was_new || use_incoming_head;
+        let mut copied = HashMap::new();
+        for reference in incoming
+            .revisions
+            .iter_mut()
+            .map(|entry| &mut entry.graph)
+            .chain(take_graph.then_some(&mut graph))
+            .flat_map(|graph| graph.nodes.iter_mut().flat_map(|node| &mut node.resources))
+        {
+            if let Some(id) = copied.get(&reference.id) {
+                reference.id.clone_from(id);
+            } else {
+                let resource = source
+                    .resources
+                    .get(&reference.id)
+                    .ok_or("Missing rig capture")?;
+                let id = self.store_capture_resource(resource.clone());
+                copied.insert(std::mem::replace(&mut reference.id, id.clone()), id);
+            }
+        }
+        if take_graph && self.graph(preset, scene)? != &graph {
+            let changed = !self.graph(preset, scene)?.same_audio(&graph);
+            *self.graph_mut(preset, scene)? = graph;
+            if changed {
+                self.graph_changed(preset, scene);
+            } else {
+                self.edit_revision += 1;
+            }
+        }
+        if !incoming.revisions.is_empty() {
+            let histories = &mut self.presets[preset].histories;
+            if let Some(existing) = histories.get_mut(&scene) {
+                existing.revisions.append(&mut incoming.revisions);
+            } else {
+                histories.insert(scene, incoming);
+            }
+            self.edit_revision += 1;
+        }
+        if take_graph {
+            let history = self.presets[preset].histories.get_mut(&scene).unwrap();
+            if history.current != incoming_head {
+                history.current = incoming_head;
+                self.edit_revision += 1;
+            }
+        }
+        self.prune_captures();
+        Ok(())
     }
     pub(crate) fn prepared_nam(&self, id: &str) -> Result<&PreparedNam> {
         let resource = self

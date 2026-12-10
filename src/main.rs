@@ -27,6 +27,7 @@ const HELP: &str = r#"ToanWood — guitar processor
 
   bazel run //:toanwood                         Start local audio and open the browser UI
   bazel run //:toanwood -- serve                 Run the loopback audio server only
+  bazel run //:toanwood -- preview               Serve the browser-audio UI on port 8080
   bazel run //:toanwood -- list                  List presets and scenes
   bazel run //:toanwood -- devices               List audio devices
   bazel run //:toanwood -- backends              List audio backends
@@ -68,6 +69,7 @@ enum Command {
     Open,
     Play,
     Serve,
+    Preview,
     Launch,
     Help,
     #[cfg(target_os = "linux")]
@@ -95,6 +97,7 @@ impl Args {
             "open" => Command::Open,
             "play" => Command::Play,
             "serve" => Command::Serve,
+            "preview" => Command::Preview,
             START_URI if input.peek().is_none() => Command::Launch,
             "help" => Command::Help,
             #[cfg(target_os = "linux")]
@@ -131,6 +134,7 @@ impl Args {
             "input",
             "output",
             "port",
+            "host",
             "web-root",
             "allow-origin",
         ];
@@ -296,6 +300,13 @@ fn run() -> Result<()> {
         print!("{HELP}");
         return Ok(());
     }
+    if args.command == Command::Preview {
+        return server::preview(
+            args.value("host", "127.0.0.1").parse()?,
+            args.integer("port", 8080, 0, 65535)? as u16,
+            args.values.get("web-root").map(PathBuf::from),
+        );
+    }
     #[cfg(target_os = "linux")]
     if args.command == Command::RegisterLaunch {
         return launcher::register();
@@ -405,19 +416,7 @@ fn run() -> Result<()> {
                     || args.command == Command::Open && args.values.is_empty(),
                 start_audio: start,
                 web_root: args.values.get("web-root").map(PathBuf::from),
-                extra_origins: std::env::var("TOANWOOD_ALLOWED_ORIGINS")
-                    .ok()
-                    .into_iter()
-                    .flat_map(|origins| {
-                        origins
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect::<Vec<_>>()
-                    })
-                    .chain(args.values.get("allow-origin").cloned())
-                    .collect(),
+                allow_origin: args.values.get("allow-origin").cloned(),
             };
             server::run(
                 server::Setup {

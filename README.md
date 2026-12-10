@@ -29,7 +29,11 @@ approve the connection the first time. The local UI is also available at
 connected tab closes. **Connect local audio** starts it again when needed.
 
 Connected tabs share the rigs, audio settings, and selected rig on the local
-server.
+server. On connection, ToanWood merges saved browser rigs and captures into the
+local workspace. It saves a copy of the shared rigs in the browser for use when
+local audio is off. A merge preserves both histories, so either version can
+be restored.
+Each audio mode saves its own audio settings.
 
 ## Rigs and captures
 
@@ -57,6 +61,14 @@ are stored in `$XDG_DATA_HOME/toanwood/rigs.zip` and audio settings in
 `~/.config`. Browser audio keeps its rigs and audio settings in browser
 storage.
 
+**Undo** moves to the parent revision of the current rig. **Redo** moves to a
+child and prompts you to choose a branch when there is more than one. Editing
+after undo creates another branch. Open **History** to switch to any saved
+revision, including a revision from a tree brought in by a workspace merge.
+Each revision records its time and stores a full effect graph. Revisions share
+the capture files they use. Moving nodes saves their placement separately
+from the revision history.
+
 ## Run from source
 
 On Linux and macOS, `nix run` builds ToanWood Local with Bazel at launch.
@@ -74,7 +86,7 @@ To build and preview the web UI from a checkout, run these commands and open
 
 ```bash
 nix develop
-bazel run //web:preview
+bazel run //:toanwood -- preview
 ```
 
 The TypeScript and React UI lives in `web/`. Bazel builds both audio engines

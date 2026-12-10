@@ -9,6 +9,7 @@ use crate::{
 };
 use convolution::{Convolver, load_ir};
 use filter::Biquad;
+use pitch_shift::PitchShift;
 
 pub type Buffer = [[f32; 2]; BLOCK];
 pub fn db(value: f32) -> f32 {
@@ -25,6 +26,7 @@ pub enum Effect {
     Delay(Box<time::Delay>),
     Reverb(Box<time::Reverb>),
     Phaser(Box<time::Phaser>),
+    PitchShift(Box<PitchShift>),
 }
 impl Effect {
     pub(crate) fn with_input(
@@ -75,6 +77,10 @@ impl Effect {
             "chorus" => Self::Delay(Box::new(time::Delay::new(n, time::DelayKind::Chorus))),
             "reverb_room" => Self::Reverb(Box::new(time::Reverb::new(n))),
             "phaser" => Self::Phaser(Box::new(time::Phaser::new(n))),
+            "pitch_shift" => {
+                PitchShift::new(n.p("semitones", 0.0), n.p("octaves", 0.0), n.p("mix", 1.0))
+                    .map_or(Self::Gain(1.0), |shift| Self::PitchShift(Box::new(shift)))
+            }
             _ => {
                 return Err(format!("unsupported enabled effect: {} ({})", n.label, n.kind).into());
             }
@@ -89,13 +95,22 @@ impl Effect {
                 | Self::Filters(_)
                 | Self::SoftClip { .. }
                 | Self::Dynamics(_)
+                | Self::PitchShift(_)
         )
+    }
+
+    pub(crate) fn latency_frames(&self) -> usize {
+        match self {
+            Self::PitchShift(_) => pitch_shift::LATENCY_FRAMES,
+            _ => 0,
+        }
     }
 
     pub fn process(&mut self, buffer: &mut Buffer) {
         match self {
             Self::Neural(e) => e.process(buffer),
             Self::Convolution(e) => e.process(buffer),
+            Self::PitchShift(e) => e.process(buffer),
             _ => {
                 for frame in buffer {
                     *frame = match self {

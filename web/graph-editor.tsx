@@ -30,6 +30,9 @@ interface GraphActions {
   state: EngineState;
   perform: Perform;
   update(node: EffectNode): void;
+  setSlider(id: string, key: string, value: number): void;
+  sliderValues: ReadonlyMap<string, EffectNode["params"]>;
+  slidersDisabled: boolean;
   removeNode(id: string): void;
   removeEdge(id: string): void;
   interact(id: string): void;
@@ -200,18 +203,16 @@ function EffectSettings({ node, label, starter, actions }: {
           <option value="full">Full</option><option value="lite">Lite</option>
         </select></label>}
       </>}
-      {effect?.controls?.map(({ key, label, min, max, step, value, unit }) => <label className="effect-number" key={key}>{label}
-        <span><input key={node.params[key] ?? value} type="number" min={min} max={max} step={step}
-          defaultValue={node.params[key] ?? value} disabled={disabled}
-          onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }}
-          onBlur={event => {
-            const requested = event.target.valueAsNumber;
-            const current = node.params[key] ?? value;
-            const next = Number.isFinite(requested) ? Math.min(max, Math.max(min, requested)) : current;
-            event.target.value = String(next);
-            if (next !== current) setParameter(key, next);
-          }} />{unit && <span aria-hidden="true">{unit}</span>}</span>
-      </label>)}
+      {effect?.controls?.map(({ key, label, min, max, step, value, unit }) => {
+        const current = actions.sliderValues.get(node.id)?.[key] ?? node.params[key] ?? value;
+        const display = `${+current.toFixed(3)}${unit ? ` ${unit}` : ""}`;
+        return <label className="effect-slider" key={key}>
+          <span>{label}</span><span className="effect-value" aria-hidden="true">{display}</span>
+          <input type="range" min={min} max={max} step={step} aria-label={label} aria-valuetext={display}
+            value={current} disabled={actions.slidersDisabled}
+            onChange={event => actions.setSlider(node.id, key, event.currentTarget.valueAsNumber)} />
+        </label>;
+      })}
       {node.type === "filter_cut" && <label>Mode <select value={node.params.highPass ? "high" : "low"}
         onChange={event => setParameter("highPass", event.target.value === "high" ? 1 : 0)} disabled={disabled}>
         <option value="low">Low-pass</option><option value="high">High-pass</option>
@@ -248,6 +249,9 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
   const irSlot = useRef<2 | 3>(2);
   const [chooseIr, setChooseIr] = useState(false);
   const [loadingCapture, setLoadingCapture] = useState(false);
+  const pendingSliders = useRef(new Map<string, EffectNode["params"]>());
+  const [sliderValues, setSliderValues] = useState<ReadonlyMap<string, EffectNode["params"]>>(pendingSliders.current);
+  const sendingSliders = useRef(false);
   const [dropEdge, setDropEdge] = useState<string | null>(null);
   const [cableDrag, setCableDrag] = useState<CableDrag | null>(null);
   const { catalog: starterCatalog, retry: retryStarters } = useStarterCatalog();
@@ -268,7 +272,10 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
   const selectedEdge = selection && "edge" in selection ? graph.edges.find(edge => edgeId(edge) === selection.edge) : undefined;
   const target = { preset: state.preset, scene: state.scene };
   const expectedRevision = state.kind === "native" ? state.workspace_revision : undefined;
-  useEffect(() => () => captureRequest.current?.abort(), []);
+  useEffect(() => () => {
+    captureRequest.current?.abort();
+    pendingSliders.current = new Map();
+  }, []);
 
   useEffect(() => {
     setNodes(graph.nodes.map(node => ({
@@ -298,6 +305,35 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
 
   function interact(id: string) {
     if (recent.current?.id === id) recent.current = null;
+  }
+
+  async function sendSliders() {
+    sendingSliders.current = true;
+    try {
+      while (pendingSliders.current.size) {
+        const pending = pendingSliders.current;
+        pendingSliders.current = new Map();
+        const current = engine.store.get();
+        if (current.preset !== target.preset || current.scene !== target.scene) break;
+        const nodes = current.graph.nodes.map(node => {
+          const params = pending.get(node.id);
+          return params ? { ...node, params: { ...node.params, ...params } } : node;
+        });
+        await control({ action: "graph", ...target, graph: { ...current.graph, nodes },
+          expected_revision: current.kind === "native" ? current.workspace_revision : undefined });
+        setSliderValues(pendingSliders.current);
+      }
+    } finally {
+      sendingSliders.current = false;
+    }
+  }
+
+  function setSlider(id: string, key: string, value: number) {
+    interact(id);
+    const pending = new Map(pendingSliders.current);
+    pendingSliders.current = pending.set(id, { ...pending.get(id), [key]: value });
+    setSliderValues(previous => new Map(previous).set(id, { ...previous.get(id), [key]: value }));
+    if (!sendingSliders.current) void sendSliders();
   }
 
   function placement(type: string, drop?: DropPoint, id = crypto.randomUUID()) {
@@ -467,6 +503,7 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
     engine, state: loadingCapture ? { ...state, busy: true } : state, perform, interact,
     dropEdge, insertionTargets, movingEffect: Boolean(cableDrag && cableDrag.node !== null), starterCatalog, signalNodes,
     update: node => { interact(node.id); void save({ ...graph, nodes: graph.nodes.map(n => n.id === node.id ? node : n) }); },
+    sliderValues, setSlider, slidersDisabled: loadingCapture || (state.kind === "browser" && state.busy && sliderValues.size === 0),
     removeNode: id => remove(new Set([id]), new Set()),
     removeEdge: id => remove(new Set(), new Set([id])),
   };

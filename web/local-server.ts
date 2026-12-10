@@ -1,9 +1,9 @@
 import { z } from "zod/mini";
 import {
   activeRigSchema, analysisSchema, apiErrorSchema, catalogPage, configSchema, defaultConfig, errorMessage,
-  graphSchema, levelsSchema, metersSchema, modelSchema, namSizeSchema, pairingMessageSchema, parseStored, queryParams, rigNameSchema,
+  graphSchema, levelsSchema, metersSchema, modelSchema, namSizeSchema, pairingMessageSchema, parseStored, queryParams, rigBaselineSchema, rigHistorySchema, rigNameSchema, rigRevisionSchema,
   tokenSchema, toneSchema, userSchema,
-  type CaptureDestination, type CatalogSelection, type CatalogService, type LevelChanges, type NativeControl, type NativeEngine, type NativeEngineState, type NativeTelemetry, type Query,
+  type BrowserRig, type BrowserWorkspace, type SavedBrowserWorkspace, type CaptureDestination, type CatalogSelection, type CatalogService, type LevelChanges, type NativeControl, type NativeEngine, type NativeEngineState, type NativeTelemetry, type Query,
   type SharedControl, type Slot,
 } from "./types.ts";
 import { createStore } from "./store.ts";
@@ -39,14 +39,13 @@ interface RequestOptions {
   data?: SharedControl | NativeControl | { action: "play" } | CatalogSelection
     | (CaptureDestination & { slot: Slot; tone: number; model: number; expected_model?: number | undefined }) | Record<string, never>;
   file?: Blob;
-  method?: "GET" | "POST";
   signal?: AbortSignal;
   timeout?: number;
   bootstrap?: boolean;
 }
 
-async function request<T>(schema: z.ZodMiniType<T>, origin: string, path: string, options: RequestOptions = {}): Promise<T> {
-  const { token, data, file, method = data || file ? "POST" : "GET", signal, timeout = 5000, bootstrap } = options;
+async function requestResponse(origin: string, path: string, options: RequestOptions = {}) {
+  const { token, data, file, signal, timeout = 5000, bootstrap } = options;
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
   if (data) headers["Content-Type"] = "application/json";
@@ -54,16 +53,20 @@ async function request<T>(schema: z.ZodMiniType<T>, origin: string, path: string
   if (bootstrap) headers["X-ToanWood-Client"] = "1";
   const deadline = AbortSignal.timeout(timeout);
   const result = await fetch(`${origin}/api/v1${path}`, {
-    method, headers, body: file ?? (data ? JSON.stringify(data) : null),
+    method: data || file ? "POST" : "GET", headers, body: file ?? (data ? JSON.stringify(data) : null),
     cache: "no-store", credentials: "omit", mode: "cors", targetAddressSpace: "loopback",
     signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
   });
-  const value: unknown = await result.json();
   if (!result.ok) {
+    const value: unknown = await result.json();
     const details = apiErrorSchema.safeParse(value);
     throw new Error(details.success ? details.data.error : `Local server returned HTTP ${result.status}.`);
   }
-  return schema.parse(value);
+  return result;
+}
+
+async function request<T>(schema: z.ZodMiniType<T>, origin: string, path: string, options?: RequestOptions): Promise<T> {
+  return schema.parse(await (await requestResponse(origin, path, options)).json());
 }
 
 async function discover(origin: string, timeout: number) {
@@ -160,7 +163,8 @@ const deviceSchema = z.object({
 });
 const nativeSourceSchema = z.object({
   tone_id: z.number(), title: z.string(), creator: z.string(), tone_url: z.nullish(z.string()),
-  model: z.nullish(z.object({ id: z.number(), name: z.string() })),
+  provider: z.optional(z.string()), license: z.optional(z.string()),
+  model: z.nullish(z.object({ id: z.number(), name: z.string(), download_url: z.optional(z.string()) })),
 });
 const nativeCaptureSchema = z.object({
   name: z.string(), source: z.nullable(nativeSourceSchema), size: z.nullish(namSizeSchema),
@@ -174,7 +178,8 @@ const scanSchema = z.object({
 });
 export const nativeStateSchema = z.extend(levelsSchema, {
   config: configSchema, backend: z.nullable(z.string()), requested: z.boolean(), busy: z.boolean(), playing: z.boolean(),
-  workspace_revision: z.number(),
+  workspace_sync: z.boolean(), workspace_revision: z.number(),
+  history: z.nullable(rigHistorySchema),
   error: z.nullable(z.string()), storage_error: z.nullable(z.string()), preset: z.number(), scene: z.number(),
   rigs: z.array(rigNameSchema), graph: graphSchema, graph_captures: z.record(z.string(), nativeCaptureSchema),
   meters: z.nullable(metersSchema), active_config: z.nullable(configSchema),
@@ -190,12 +195,118 @@ function normalizeSource(source: z.infer<typeof nativeSourceSchema> | null) {
   return source && {
     title: source.title, creator: source.creator, toneId: source.tone_id, url: source.tone_url,
     modelId: source.model?.id, model: source.model?.name,
+    provider: source.provider, license: source.license, downloadUrl: source.model?.download_url,
   };
 }
+
+function workspaceUpload(workspace: BrowserWorkspace) {
+  const files: File[] = [];
+  const indexes = new Map<File, number>();
+  function snapshot({ graph, captures }: Pick<BrowserRig, "graph" | "captures">) {
+    return {
+      graph,
+      captures: Object.fromEntries(graph.nodes.flatMap(node => {
+        const capture = captures[node.id];
+        if (!capture) return [];
+        let file = indexes.get(capture.file);
+        if (file === undefined) {
+          file = files.length;
+          indexes.set(capture.file, file);
+          files.push(capture.file);
+        }
+        const source = capture.source;
+        return [[node.id, { name: capture.name, bytes: capture.file.size, file, source: source && {
+          provider: source.provider ?? "TONE3000", tone_id: source.toneId, title: source.title,
+          creator: source.creator, license: source.license ?? "", tone_url: source.url,
+          model: source.modelId === undefined ? undefined : {
+            id: source.modelId, name: source.model ?? capture.name, download_url: source.downloadUrl,
+          },
+        } }]];
+      })),
+    };
+  }
+  const rigs = workspace.rigs.map(rig => ({
+    name: rig.name, baseline: rig.baseline, ...snapshot(rig),
+    history: { current: rig.history.current, revisions: rig.history.revisions.map(entry => ({
+      id: entry.id, parent: entry.parent, label: entry.label, created_at: entry.created_at, ...snapshot(entry),
+    })) },
+  }));
+  const manifest = new TextEncoder().encode(JSON.stringify({
+    rigs, files: files.map(file => file.size),
+  }));
+  const prefix = new ArrayBuffer(4);
+  new DataView(prefix).setUint32(0, manifest.byteLength, true);
+  return new Blob([prefix, manifest, ...files]);
+}
+
+const wireGraphSchema = z.object({
+  graph: graphSchema,
+  captures: z.record(z.string(), z.extend(nativeCaptureSchema, {
+    bytes: z.int().check(z.minimum(1)), file: z.int().check(z.minimum(0)),
+  })),
+});
+const wireRevisionSchema = z.extend(wireGraphSchema, rigRevisionSchema.shape);
+const workspaceManifest = z.object({
+  revision: z.number(), preset: z.int().check(z.minimum(0)), scene: z.number(),
+  files: z.array(z.int().check(z.minimum(1))),
+  rigs: z.array(z.extend(wireGraphSchema, {
+    name: z.string(), baseline: rigBaselineSchema,
+    history: z.object({ current: z.string(), revisions: z.array(wireRevisionSchema) }),
+  })),
+});
+
+async function decodeWorkspace(body: Blob) {
+  const header = new DataView(await body.slice(0, 4).arrayBuffer());
+  let offset = 4 + header.getUint32(0, true);
+  const metadata = workspaceManifest.parse(JSON.parse(await body.slice(4, offset).text()));
+  const blobs = metadata.files.map(length => {
+    const bytes = body.slice(offset, offset + length);
+    offset += length;
+    return bytes;
+  });
+  const files = new Map<number, File>();
+  function snapshot({ graph, captures }: z.infer<typeof wireGraphSchema>) {
+    return {
+      graph,
+      captures: Object.fromEntries(graph.nodes.flatMap(node => {
+        const capture = captures[node.id];
+        if (!capture) return [];
+        const blob = blobs[capture.file];
+        if (blob?.size !== capture.bytes) throw new Error("A rig capture is missing from the download.");
+        const file = files.get(capture.file) ?? new File([blob], capture.name);
+        files.set(capture.file, file);
+        return [[node.id, { name: capture.name, file, size: capture.size, source: normalizeSource(capture.source) }]];
+      })),
+    };
+  }
+  const rigs = metadata.rigs.map(rig => ({
+    name: rig.name, baseline: rig.baseline, ...snapshot(rig),
+    history: { current: rig.history.current, revisions: rig.history.revisions.map(entry => ({
+      id: entry.id, parent: entry.parent, label: entry.label, created_at: entry.created_at, ...snapshot(entry),
+    })) },
+  }));
+  if (offset !== body.size || metadata.preset >= rigs.length) throw new Error("The local workspace download is incomplete.");
+  return { workspace: { preset: metadata.preset, rigs }, key: workspaceKey(metadata.revision, metadata.preset, metadata.scene) };
+}
+
+const workspaceKey = (revision: number, preset: number, scene: number) => `${revision}/${preset}/${scene}`;
+
+type WorkspaceStorage = {
+  read(): Promise<SavedBrowserWorkspace | undefined>;
+  save(workspace: BrowserWorkspace, expected: string | null): Promise<string | undefined>;
+};
+
+type WorkspaceMirror = {
+  attempted?: string;
+  saved?: string;
+  browserVersion?: string;
+  error?: string;
+};
 
 export function createNativeEngine(
   { origin, token }: PairedConnection,
   disconnected: (error: unknown) => void,
+  workspaceStorage?: WorkspaceStorage,
 ): NativeEngine {
   const store = createStore<NativeEngineState>({
     kind: "native", busy: true, config: defaultConfig, status: "Connecting to local audio…", outputs: [],
@@ -217,6 +328,8 @@ export function createNativeEngine(
   let streamGeneration = 0;
   let latest: Snapshot | undefined;
   let ready = false;
+  let mirror: WorkspaceMirror = {};
+  let syncing = false;
   let actions = Promise.resolve();
   type LevelsRequest = { value: LevelChanges; waiters: { resolve(): void; reject(error: unknown): void }[] };
   let nextLevels: LevelsRequest | undefined;
@@ -243,10 +356,11 @@ export function createNativeEngine(
       return { id: device.id, label: device.name, count: device.id === current.input ? current.input_channels : report?.channels || device.input_channels?.[0] || 2,
         levels, unavailable: Boolean(report?.error), counts: device.input_channels };
     });
-    const { sequence: _sequence, input_db, output_db, muted, analysis, meters, scan: { running, status }, ...snapshot } = state;
+    const { sequence: _sequence, workspace_sync: _workspaceSync, input_db, output_db, muted, analysis, meters, scan: { running, status }, ...snapshot } = state;
     telemetry.set({ inputs, analysis, meters });
     const next = {
       ...snapshot, scan: { running, status }, busy: !ready || state.busy,
+      storage_error: state.storage_error ?? mirror.error ?? null,
       levels: { input_db, output_db, muted },
       outputs: devices.filter(device => device.direction !== "Input"),
       outputSupported: true,
@@ -291,9 +405,47 @@ export function createNativeEngine(
       void refreshDevices(name);
     }
     apply(state);
+    void syncWorkspace();
   }
 
-  function connectSocket(): Promise<Snapshot> {
+  async function syncWorkspace() {
+    if (!workspaceStorage || !ready || !latest?.workspace_sync || syncing || finished) return;
+    const current = mirror;
+    const key = workspaceKey(latest.workspace_revision, latest.preset, latest.scene);
+    if (current.saved === key) current.attempted = key;
+    if (current.attempted === key) return;
+    syncing = true;
+    current.attempted = key;
+    try {
+      const browser = current.browserVersion === undefined ? await workspaceStorage.read() : undefined;
+      if (current !== mirror || finished) return;
+      const response = await requestResponse(origin, "/workspace", {
+        token, signal: abort.signal, timeout: 60000, ...(browser && { file: workspaceUpload(browser) }),
+      });
+      const merged = await decodeWorkspace(await response.blob());
+      if (current !== mirror || finished) return;
+      const expected = current.browserVersion ?? browser?.storageVersion ?? null;
+      const saved = await workspaceStorage.save(merged.workspace, expected);
+      if (current !== mirror || finished) return;
+      if (saved === undefined) {
+        mirror = {};
+        return;
+      }
+      current.browserVersion = saved;
+      current.saved = merged.key;
+      delete current.error;
+    } catch (error) {
+      if (current === mirror && !finished) current.error = `Could not merge rigs. ${errorMessage(error)}`;
+    } finally {
+      syncing = false;
+      if (!finished && latest) {
+        apply(latest);
+        void syncWorkspace();
+      }
+    }
+  }
+
+  function connectSocket(): Promise<void> {
     return new Promise((resolve, reject) => {
       abort.signal.throwIfAborted();
       const url = new URL("/api/v1/events", origin);
@@ -301,6 +453,7 @@ export function createNativeEngine(
       const connection = new WebSocket(url);
       socket = connection;
       streamGeneration++;
+      mirror = {};
       let receiving = false;
       const fail = () => {
         connection.close();
@@ -316,7 +469,7 @@ export function createNativeEngine(
           if (!receiving) {
             clearTimeout(timeout);
             receiving = true;
-            resolve(state);
+            resolve();
           }
           receive(state);
         } catch {
@@ -344,6 +497,7 @@ export function createNativeEngine(
           await connectSocket();
           ready = true;
           if (latest) apply(latest);
+          void syncWorkspace();
           return;
         } catch (error) {
           if (attempt === 2) throw error;
@@ -451,6 +605,7 @@ export function createNativeEngine(
       }
       ready = true;
       if (latest) apply(latest);
+      void syncWorkspace();
     },
     close() {
       finished = true;

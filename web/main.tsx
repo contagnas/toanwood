@@ -2,12 +2,13 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type Re
 import { createRoot } from "react-dom/client";
 import { Catalog } from "./catalog.tsx";
 import { createBrowserEngine } from "./browser.ts";
+import { loadRig, saveMergedRig } from "./storage.ts";
 import { connectFromPopup, createNativeEngine, findLocalServer, LocalAudioUnavailable, waitForLocalServer, type PairedConnection } from "./local-server.ts";
 import { GraphEditor, type CatalogTarget } from "./graph-editor.tsx";
 
 import {
   errorMessage, type AnalysisState, type AudioConfig,
-  type ControlHandler, type Engine, type EngineState, type EngineTelemetry, type InputDevice, type Levels, type Task, type Tone,
+  type ControlHandler, type Engine, type EngineState, type EngineTelemetry, type InputDevice, type Levels, type RigHistory, type Task, type Tone,
 } from "./types.ts";
 
 type LocalSetup = "starting" | "ready" | "unavailable" | null;
@@ -18,6 +19,7 @@ interface AudioControls {
 }
 
 const pitchNames = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
+const revisionTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
 
 function TopBar({ children }: { children?: ReactNode }) {
   return <header className="topbar"><div className="topbar-inner">
@@ -43,6 +45,7 @@ function RigPicker({ state, control }: AudioControls) {
     {current && <>
       <button type="button" disabled={state.busy} onClick={() => control({ action: "copy", preset: state.preset })}>New rig</button>
       <button type="button" disabled={state.busy} onClick={() => setRename(current.name)}>Rename</button>
+      {state.history && <RigRevisions key={`${state.preset}/${state.scene}`} state={state} control={control} history={state.history} />}
       {rename !== null && <form className="rig-rename" onSubmit={event => {
         event.preventDefault();
         void control({ action: "rename", preset: state.preset, name: rename });
@@ -53,6 +56,60 @@ function RigPicker({ state, control }: AudioControls) {
         <button type="button" onClick={() => setRename(null)}>Cancel</button>
       </form>}
     </>}
+  </div>;
+}
+
+function RigRevisions({ history, state, control }: AudioControls & { history: RigHistory }) {
+  const [open, setOpen] = useState(false);
+  const [chooseBranch, setChooseBranch] = useState(false);
+  const { current, revisions } = history;
+  const children = new Map<string | null, (typeof revisions)>();
+  const order = new Map<string, number>();
+  revisions.forEach((entry, index) => {
+    order.set(entry.id, index + 1);
+    const siblings = children.get(entry.parent) ?? [];
+    siblings.push(entry);
+    children.set(entry.parent, siblings);
+  });
+  const previous = revisions.find(entry => entry.id === current)?.parent;
+  const branches = children.get(current) ?? [];
+  const checkout = (revision: string) => {
+    setChooseBranch(false);
+    void control({ action: "checkout", preset: state.preset, scene: state.scene, revision,
+      expected_revision: state.kind === "native" ? state.workspace_revision : undefined });
+  };
+  // Flatten iteratively so a long editing session can still display its history.
+  const rows: { entry: (typeof revisions)[number]; depth: number }[] = [];
+  const stack = (children.get(null) ?? []).map(entry => ({ entry, depth: 0 })).reverse();
+  const visited = new Set<string>();
+  while (stack.length) {
+    const row = stack.pop();
+    if (!row || visited.has(row.entry.id)) continue;
+    visited.add(row.entry.id);
+    rows.push(row);
+    const next = children.get(row.entry.id) ?? [];
+    for (const entry of next.toReversed()) stack.push({ entry, depth: row.depth + 1 });
+  }
+  return <div className="rig-history">
+    <button type="button" disabled={state.busy || !previous} onClick={() => { if (previous) checkout(previous); }}>Undo</button>
+    <button type="button" disabled={state.busy || branches.length === 0} onClick={() => {
+      if (branches.length === 1 && branches[0]) checkout(branches[0].id);
+      else { setOpen(true); setChooseBranch(true); }
+    }}>Redo</button>
+    <button type="button" aria-expanded={open} onClick={() => { setOpen(!open); setChooseBranch(false); }}>History</button>
+    {open && <section className="rig-history-panel" aria-label="Rig revision history" onKeyDown={event => {
+      if (event.key === "Escape") { setOpen(false); setChooseBranch(false); }
+    }}>
+      {chooseBranch && <p>Choose a redo branch.</p>}
+      <ol>{rows.map(({ entry, depth }) => <li key={entry.id} data-root={depth === 0 ? "" : undefined}
+        style={{ marginInlineStart: `${Math.min(depth, 18) * 0.7}rem` }}>
+        <button type="button" disabled={state.busy || entry.id === current || (chooseBranch && entry.parent !== current)}
+          aria-current={entry.id === current ? "step" : undefined} onClick={() => checkout(entry.id)}>
+          {entry.label} <span>· {order.get(entry.id)}</span>
+          <time dateTime={new Date(entry.created_at).toISOString()}>{revisionTime.format(entry.created_at)}</time>
+        </button>
+      </li>)}</ol>
+    </section>}
   </div>;
 }
 
@@ -255,15 +312,17 @@ function StatusBar({ state, engine, control, children }: AudioControls & { engin
   const browser = telemetry.kind === "browser" ? telemetry.diagnostics : null;
   const audioState = state.playing ? "running" : state.busy ? "starting" : "stopped";
   return <footer className="audio-status">
-    {state.levels && <GainControls snapshot={state.levels} native={state.kind === "native"} control={control} output />}
+    <div className="status-controls">
+      {state.levels && <GainControls snapshot={state.levels} native={state.kind === "native"} control={control} output />}
+    </div>
     <div className="status-metrics">
-      <span id="audio-state" data-state={audioState}>{state.playing ? "Audio live" : state.busy ? "Opening audio" : "Audio idle"}</span>
-      {native && <><span>DSP <strong>{native.cpu_percent.toFixed(1)}%</strong></span>
-        <span>Buffer <strong>{native.input_buffer}/{native.output_buffer}</strong> frames</span>
-        <span>Dropouts <strong>{native.xruns}</strong></span></>}
-      {browser && <><span>Block <strong>{browser.quantum}</strong> frames</span>
-        <span>Playback <strong>{(browser.playback * 1000).toFixed(1)} ms</strong></span>
-        {browser.warning && <span className="status-warning" title={browser.warning}>Buffer above request</span>}</>}
+      <div id="audio-state" data-state={audioState}>{state.playing ? "Audio live" : state.busy ? "Opening audio" : "Audio idle"}</div>
+      <div>{native ? <>DSP <strong>{native.cpu_percent.toFixed(1)}%</strong></>
+        : browser && <>Block <strong>{browser.quantum}</strong> frames</>}</div>
+      <div>{native ? <>Buffer <strong>{native.input_buffer}/{native.output_buffer}</strong> frames</>
+        : browser && <>Playback <strong>{(browser.playback * 1000).toFixed(1)} ms</strong></>}</div>
+      <div>{native ? <>Dropouts <strong>{native.xruns}</strong></>
+        : browser?.warning && <span className="status-warning" title={browser.warning}>Buffer above request</span>}</div>
     </div>
     <div className="status-notices">{children}</div>
   </footer>;
@@ -304,7 +363,7 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
       case "retry_storage":
         if (engine.kind === "browser") await engine.retryStorage();
         break;
-      case "levels": case "route": case "rig": case "graph": case "copy": case "rename":
+      case "levels": case "route": case "rig": case "graph": case "copy": case "rename": case "checkout":
         await engine.control(action);
         break;
     }
@@ -342,8 +401,8 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
       </p>}
       settings={audioOpen && <AudioSetup state={state} control={control} engine={engine} close={() => setAudioOpen(false)} />} />
     <StatusBar state={state} engine={engine} control={control}>
-      {problem && <span className="status-warning" role="status">{problem}</span>}
-      {progress && <span role="status">{progress}</span>}
+      {(problem || progress) && <div className={problem ? "status-warning" : undefined}
+        role="status" title={problem || progress || undefined}>{problem || progress}</div>}
       {state.kind === "browser" && localSetup === "ready" && <a href="http://127.0.0.1:44100/">Open local UI</a>}
       {state.kind === "browser" && localSetup === "unavailable" &&
         <a href="https://toanwood.com/downloads/" target="_blank" rel="noreferrer">Download ToanWood Local</a>}
@@ -376,7 +435,7 @@ function App() {
           setConnectionError("The local audio server disconnected. Using browser audio.");
           void switchTo(null);
         }
-      }) : browser();
+      }, { read: loadRig, save: saveMergedRig }) : browser();
       ref.current = next;
       setEngine(next);
       setAvailable(false);

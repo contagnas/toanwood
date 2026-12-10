@@ -89,6 +89,22 @@ impl Workspace {
         self.saved = stamp;
     }
 
+    pub(super) fn available(&self) -> bool {
+        self.path.is_some()
+    }
+
+    pub(super) fn save_merge(&mut self, stamp: Stamp, library: &Library) -> Result<()> {
+        self.join();
+        let path = self
+            .path
+            .as_ref()
+            .ok_or("No user data directory is available for saving rigs")?;
+        Self::write(path, stamp, library)?;
+        self.begin(stamp);
+        self.error = None;
+        Ok(())
+    }
+
     pub(super) fn update(&mut self, stamp: Stamp, library: &Arc<Library>) {
         if self
             .pending
@@ -103,12 +119,10 @@ impl Workspace {
         {
             self.attempted = stamp;
             let library = Arc::clone(library);
-            let state = Self::state(stamp);
             match thread::Builder::new()
                 .name("toanwood-rig-save".into())
-                .spawn(move || {
-                    write_private_file(&path, |file| library.write_workspace(file, &state))
-                }) {
+                .spawn(move || Self::write(&path, stamp, &library))
+            {
                 Ok(worker) => self.pending = Some((stamp, worker)),
                 Err(error) => self.record(stamp, Err(error.into())),
             }
@@ -120,18 +134,18 @@ impl Workspace {
         if self.saved != stamp
             && let Some(path) = &self.path
         {
-            let state = Self::state(stamp);
-            let result = write_private_file(path, |file| library.write_workspace(file, &state));
+            let result = Self::write(path, stamp, library);
             self.record(stamp, result);
         }
     }
 
-    fn state(stamp: Stamp) -> RigState {
-        RigState {
+    fn write(path: &Path, stamp: Stamp, library: &Library) -> Result<()> {
+        let state = RigState {
             version: VERSION,
             preset: stamp.preset,
             scene: stamp.scene,
-        }
+        };
+        write_private_file(path, |file| library.write_workspace(file, &state))
     }
 
     fn join(&mut self) {

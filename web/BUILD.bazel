@@ -1,4 +1,4 @@
-load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_test")
+load("@aspect_rules_js//js:defs.bzl", "js_test")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("@bazel_lib//lib:copy_file.bzl", "copy_file")
@@ -99,20 +99,6 @@ ts_bundle(
     entry_point = "downloads.ts",
     checks = CHECKS,
     visibility = ["//:__pkg__"],
-)
-
-ts_bundle(
-    name = "preview_server",
-    entry_point = "preview.ts",
-    checks = CHECKS,
-    platform = "node",
-)
-
-js_binary(
-    name = "preview",
-    entry_point = ":preview_server",
-    data = [":dist"],
-    fixed_args = ["--root", "$(rootpath :dist)"],
 )
 
 browser_wasm(

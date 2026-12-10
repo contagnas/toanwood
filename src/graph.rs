@@ -21,6 +21,7 @@ pub struct Graph {
     input: usize,
     output: usize,
     mono_input: bool,
+    latency_frames: usize,
 }
 impl Graph {
     pub fn new(graph: &SignalGraph, library: &Library) -> Result<Self> {
@@ -123,6 +124,7 @@ impl Graph {
         // Decide before processing starts. Stateful models need both histories
         // after any stage that can make the channels differ.
         let mut mono_outputs = vec![false; routes.len()];
+        let mut latencies = vec![0; routes.len()];
         let mut stages: Vec<Option<Stage>> = (0..routes.len()).map(|_| None).collect();
         let mut nam_budget = NAM_RIG_BUDGET;
         for &index in &order {
@@ -135,6 +137,12 @@ impl Graph {
             let effect = Effect::with_input(node, library, mono, &mut nam_budget)
                 .map_err(|e| format!("{}: {e}", node.label))?;
             mono_outputs[index] = mono && effect.preserves_mono();
+            latencies[index] = incoming
+                .iter()
+                .map(|edge| latencies[edge.source])
+                .max()
+                .unwrap_or(0)
+                + effect.latency_frames();
             stages[index] = Some(Stage {
                 effect,
                 incoming,
@@ -158,7 +166,12 @@ impl Graph {
             input,
             output,
             mono_input,
+            latency_frames: latencies[output],
         })
+    }
+
+    pub fn latency_frames(&self) -> usize {
+        self.latency_frames
     }
     pub fn process(&mut self, input: &Buffer, output: &mut Buffer) {
         let input = if self.mono_input {
@@ -208,6 +221,80 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SAMPLE_RATE, preset::Node};
+    use std::f64::consts::TAU;
+
+    #[test]
+    fn pitch_shifter_transposes_both_channels() {
+        let library = Library::workspace();
+        let frequencies = [82.4069, 164.8138];
+        let mut output = [[0.0; 2]; BLOCK];
+        for (semitones, octaves) in [
+            (7.0, 0.0),
+            (0.0, -1.0),
+            (5.0, 1.0),
+            (-3.0, -1.0),
+            (-12.0, -2.0),
+            (12.0, 2.0),
+        ] {
+            let signal = SignalGraph::chain([Node::new(
+                "pitch",
+                "pitch_shift",
+                "Pitch Shifter",
+                &[("semitones", semitones), ("octaves", octaves)],
+            )]);
+            let mut graph = Graph::new(&signal, &library).unwrap();
+            let ratio = (f64::from(semitones + 12.0 * octaves) / 12.0).exp2();
+            let mut correlation = [[0.0; 2]; 2];
+            let mut samples = 0;
+            for block in 0..(2 * SAMPLE_RATE as usize / BLOCK) {
+                let radians = |frame| TAU * (block * BLOCK + frame) as f64 / f64::from(SAMPLE_RATE);
+                let input = std::array::from_fn(|frame| {
+                    frequencies.map(|hz| (radians(frame) * hz).sin() as f32 * 0.5)
+                });
+                assert_eq!(
+                    crate::allocation_test::measure(|| graph.process(&input, &mut output)),
+                    0
+                );
+                if block < SAMPLE_RATE as usize / (2 * BLOCK) {
+                    continue;
+                }
+                for (frame, channels) in output.iter().enumerate() {
+                    for ch in 0..2 {
+                        let (sin, cos) = (radians(frame) * frequencies[ch] * ratio).sin_cos();
+                        correlation[ch][0] += f64::from(channels[ch]) * sin;
+                        correlation[ch][1] += f64::from(channels[ch]) * cos;
+                    }
+                    samples += 1;
+                }
+            }
+            for [sin, cos] in correlation {
+                let amplitude = 2.0 * sin.hypot(cos) / f64::from(samples);
+                assert!(
+                    amplitude > 0.35,
+                    "{semitones} semitones, {octaves} octaves: {amplitude}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pitch_shifter_passes_dry_audio_without_delay() {
+        let library = Library::workspace();
+        let input = std::array::from_fn(|frame| [frame as f32 / BLOCK as f32, -0.25]);
+        for params in [
+            [("semitones", -12.0), ("octaves", 1.0)],
+            [("octaves", 2.0), ("mix", 0.0)],
+        ] {
+            let signal =
+                SignalGraph::chain([Node::new("pitch", "pitch_shift", "Pitch Shifter", &params)]);
+            let mut graph = Graph::new(&signal, &library).unwrap();
+            let mut output = [[0.0; 2]; BLOCK];
+            graph.process(&input, &mut output);
+            assert_eq!(input, output);
+        }
+    }
+
     #[test]
     fn starter_rigs_produce_usable_levels_without_allocating() {
         let library = Library::starter_workspace().unwrap();

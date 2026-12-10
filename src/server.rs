@@ -1,5 +1,6 @@
 //! Loopback HTTP control for the native guitar engine.
 mod catalog;
+mod seed;
 
 use self::catalog::Catalog;
 use crate::{
@@ -21,11 +22,12 @@ use axum::{
 use directories::BaseDirs;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
     io::{self, Write},
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddrV4},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -47,6 +49,8 @@ const API: &str = "/api/v1";
 const CAPTURE_LIMIT: usize = 32 * 1024 * 1024;
 const JSON_LIMIT: usize = 256 * 1024;
 const POLL: Duration = Duration::from_millis(40);
+const SEED_LIMIT: usize = 256 * 1024 * 1024;
+const WORKSPACE_MANIFEST_LIMIT: usize = 32 * 1024 * 1024;
 const STARTUP_GRACE: Duration = Duration::from_secs(45);
 const RECONNECT_GRACE: Duration = Duration::from_secs(10);
 const SLOTS: [RigSlot; 4] = [
@@ -62,7 +66,7 @@ pub struct Options {
     pub reuse_existing: bool,
     pub start_audio: bool,
     pub web_root: Option<PathBuf>,
-    pub extra_origins: Vec<String>,
+    pub allow_origin: Option<String>,
 }
 
 pub struct Setup {
@@ -136,12 +140,24 @@ enum Action {
         graph: SignalGraph,
         expected_revision: Option<u64>,
     },
+    Checkout {
+        preset: usize,
+        scene: usize,
+        revision: String,
+        expected_revision: Option<u64>,
+    },
     Analysis {
         enabled: bool,
         reference: f32,
     },
     Scan,
     CancelScan,
+}
+
+fn revision_id() -> Result<String> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| "Could not create a rig revision")?;
+    Ok(id.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 impl Native {
@@ -244,6 +260,12 @@ impl Native {
             expected.is_some() || target.keep_size,
         )?;
         Graph::new_mono_input(candidate.graph(target.preset, target.scene)?, &candidate)?;
+        candidate.record_revision(
+            target.preset,
+            target.scene,
+            revision_id()?,
+            "Capture changed",
+        )?;
         *library = Arc::new(candidate);
         self.pending |=
             self.play && (target.preset, target.scene) == (self.setup.preset, self.setup.scene);
@@ -300,7 +322,21 @@ impl Native {
                 setup.scene = scene;
             }
             Action::Copy { preset } => {
-                setup.preset = Arc::make_mut(&mut setup.session.library).copy_rig(preset)?;
+                let library = Arc::make_mut(&mut setup.session.library);
+                let scene_count = library
+                    .presets
+                    .get(preset)
+                    .ok_or("Preset index out of range")?
+                    .scenes
+                    .len()
+                    .max(1);
+                let ids = (0..scene_count)
+                    .map(|_| revision_id())
+                    .collect::<Result<Vec<_>>>()?;
+                setup.preset = library.copy_rig(preset)?;
+                for (scene, id) in ids.into_iter().enumerate() {
+                    library.record_revision(setup.preset, scene, id, "Initial rig")?;
+                }
                 setup.scene = 0;
                 self.pending |= self.play;
             }
@@ -318,8 +354,28 @@ impl Native {
                 {
                     return Err("Another tab changed the rig. Try the edit again.".into());
                 }
+                let id = revision_id()?;
+                let library = Arc::make_mut(&mut setup.session.library);
+                let changed = library.replace_graph(preset, scene, graph)?;
+                if changed {
+                    library.record_revision(preset, scene, id, "Graph edited")?;
+                }
+                self.pending |=
+                    changed && self.play && (preset, scene) == (setup.preset, setup.scene);
+            }
+            Action::Checkout {
+                preset,
+                scene,
+                revision,
+                expected_revision,
+            } => {
+                if expected_revision
+                    .is_some_and(|expected| expected != setup.session.library.edit_revision())
+                {
+                    return Err("Another tab changed the rig. Choose the revision again.".into());
+                }
                 let changed = Arc::make_mut(&mut setup.session.library)
-                    .replace_graph(preset, scene, graph)?;
+                    .checkout_revision(preset, scene, &revision)?;
                 self.pending |=
                     changed && self.play && (preset, scene) == (setup.preset, setup.scene);
             }
@@ -363,6 +419,30 @@ impl Native {
         );
     }
 
+    fn merge_workspace(&mut self, seed: seed::Seed, server: &str) -> Result<()> {
+        let mut stamp = self.stamp();
+        let setup = &mut self.setup;
+        let Some(workspace) = setup
+            .workspace
+            .as_mut()
+            .filter(|workspace| workspace.available())
+        else {
+            return Err("No local workspace is available".into());
+        };
+        let previous = &setup.session.library;
+        let mut library = (**previous).clone();
+        seed.merge(&mut library, server)?;
+        if stamp.revision != library.edit_revision() {
+            stamp.revision = library.edit_revision();
+            workspace.save_merge(stamp, &library)?;
+            self.pending |= self.play
+                && previous.revision(stamp.preset, stamp.scene)
+                    != library.revision(stamp.preset, stamp.scene);
+            setup.session.library = Arc::new(library);
+        }
+        Ok(())
+    }
+
     fn state(&self) -> Value {
         let Setup {
             session,
@@ -394,7 +474,14 @@ impl Native {
             })
             .collect();
         json!({
+            "workspace_sync": workspace.as_ref().is_some_and(Workspace::available),
             "workspace_revision": library.edit_revision(),
+            "history": library.history(*preset, *scene).map(|history| json!({
+                "current": history.current,
+                "revisions": history.revisions.iter().map(|entry| json!({
+                    "id": entry.id, "parent": entry.parent, "label": entry.label, "created_at": entry.created_at,
+                })).collect::<Vec<_>>(),
+            })),
             "config": config, "backend": config.backend_name().ok(), "requested": self.play,
             "busy": session.busy() || self.pending, "playing": session.active.is_some(),
             "error": session.error, "storage_error": workspace.as_ref().and_then(|w| w.error.as_ref()).or(settings.error.as_ref()),
@@ -438,6 +525,7 @@ struct App {
     origins: HashSet<String>,
     web_root: Option<PathBuf>,
     token: String,
+    workspace_id: String,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -580,6 +668,10 @@ async fn http(State(app): State<Arc<App>>, request: Request) -> HttpResponse {
             );
         }
         let limit = match (parts.method.clone(), api) {
+            (Method::POST, Some("/workspace")) => Some((
+                4 + SEED_LIMIT + WORKSPACE_MANIFEST_LIMIT,
+                "application/octet-stream",
+            )),
             (Method::POST, Some("/capture")) => {
                 Some((CAPTURE_LIMIT + JSON_LIMIT, "application/octet-stream"))
             }
@@ -746,6 +838,12 @@ impl App {
                     failure(403, "Open the local ToanWood page to pair.")
                 }
             }
+            (method @ (Method::GET | Method::POST), Some("/workspace")) => {
+                match self.exchange_workspace((method == Method::POST).then_some(data)) {
+                    Ok(data) => bytes(200, "application/octet-stream", data),
+                    Err(error) => failure(400, error),
+                }
+            }
             (method, Some(api_path)) => match self.api(method, api_path, &params, data) {
                 Ok(value) => response(200, value),
                 Err(error) => failure(400, error),
@@ -774,6 +872,9 @@ impl App {
                     )
                 }
             }
+            (Method::GET | Method::HEAD, None) if path == "/starter-tones/catalog.json" => {
+                starter_catalog()
+            }
             (Method::GET | Method::HEAD, None) => asset(
                 self.web_root.as_deref(),
                 if path == "/" {
@@ -784,6 +885,27 @@ impl App {
             ),
             _ => failure(404, "Not found"),
         }
+    }
+
+    fn exchange_workspace(&self, data: Option<&[u8]>) -> Result<Vec<u8>> {
+        let upload = data.map(seed::Seed::read).transpose()?;
+        let (library, stamp) = {
+            let mut native = self.native.lock().unwrap();
+            if !native
+                .setup
+                .workspace
+                .as_ref()
+                .is_some_and(Workspace::available)
+            {
+                return Err("No local workspace is available".into());
+            }
+            if let Some(upload) = upload {
+                native.merge_workspace(upload, &self.workspace_id)?;
+                self.publish(&native);
+            }
+            (Arc::clone(&native.setup.session.library), native.stamp())
+        };
+        seed::export(&library, stamp, &self.workspace_id)
     }
 
     fn api(
@@ -926,6 +1048,51 @@ fn asset(web_root: Option<&std::path::Path>, name: &str) -> HttpResponse {
     }
 }
 
+fn starter_catalog() -> HttpResponse {
+    let index = BaseDirs::new().map(|dirs| dirs.data_dir().join("toanwood/starter-catalog.json"));
+    match index.and_then(|path| fs::read(path).ok()) {
+        Some(data) => bytes(200, "application/json", data),
+        None => failure(404, "Starter tone index is unavailable."),
+    }
+}
+
+pub fn preview(host: IpAddr, port: u16, root: Option<PathBuf>) -> Result<()> {
+    let (shutdown, mut stopped) = watch::channel(false);
+    ctrlc::set_handler(move || {
+        let _ = shutdown.send(true);
+    })?;
+    let runtime = runtime()?;
+    runtime.block_on(async {
+        let listener = TcpListener::bind((host, port)).await?;
+        println!(
+            "ToanWood preview is available at http://{}/",
+            listener.local_addr()?
+        );
+        let router = Router::new()
+            .route(
+                "/starter-tones/catalog.json",
+                get(|| async { starter_catalog() }),
+            )
+            .fallback(get(move |request: Request| {
+                let root = root.clone();
+                async move {
+                    asset(
+                        root.as_deref(),
+                        match request.uri().path() {
+                            "/" => "index.html",
+                            name => name.trim_start_matches('/'),
+                        },
+                    )
+                }
+            }));
+        tokio::select! {
+            result = axum::serve(listener, router) => result,
+            _ = stopped.changed() => Ok(()),
+        }
+    })?;
+    Ok(())
+}
+
 fn secret_eq(value: &str, secret: &str) -> bool {
     value.len() == secret.len()
         && value
@@ -952,7 +1119,7 @@ fn api_token() -> Result<String> {
     Ok(token)
 }
 
-fn origins(port: u16, extra: Vec<String>) -> Result<HashSet<String>> {
+fn origins(port: u16, extra: Option<String>) -> Result<HashSet<String>> {
     let mut allowed = HashSet::from([
         "https://toanwood.com".into(),
         "https://www.toanwood.com".into(),
@@ -961,7 +1128,7 @@ fn origins(port: u16, extra: Vec<String>) -> Result<HashSet<String>> {
         format!("http://127.0.0.1:{port}"),
         format!("http://localhost:{port}"),
     ]);
-    for origin in extra {
+    if let Some(origin) = extra {
         let url = Url::parse(&origin)?;
         let origin_value = url.origin().ascii_serialization();
         let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
@@ -1027,6 +1194,8 @@ pub fn run(mut setup: Setup, options: Options) -> Result<()> {
         };
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
+    let token = api_token()?;
+    let workspace_id = format!("{:x}", Sha256::digest(token.as_bytes()));
     let stamp = Stamp {
         revision: setup.session.library.edit_revision(),
         preset: setup.preset,
@@ -1034,6 +1203,14 @@ pub fn run(mut setup: Setup, options: Options) -> Result<()> {
     };
     if let Some(workspace) = &mut setup.workspace {
         workspace.begin(stamp);
+    }
+    let library = Arc::make_mut(&mut setup.session.library);
+    for preset in 0..library.presets.len() {
+        for scene in 0..library.presets[preset].scenes.len().max(1) {
+            if library.history(preset, scene).is_none() {
+                library.record_revision(preset, scene, revision_id()?, "Initial rig")?;
+            }
+        }
     }
     let app = Arc::new(App {
         events: watch::channel(Arc::from("")).0,
@@ -1050,9 +1227,10 @@ pub fn run(mut setup: Setup, options: Options) -> Result<()> {
         device_probe: Mutex::new(()),
         catalog: Catalog::new(),
         port,
-        origins: origins(port, options.extra_origins)?,
+        origins: origins(port, options.allow_origin)?,
         web_root: options.web_root,
-        token: api_token()?,
+        token,
+        workspace_id,
     });
     app.publish(&app.native.lock().unwrap());
     let (shutdown, mut stopped) = watch::channel(false);
@@ -1214,11 +1392,11 @@ mod tests {
 
     #[test]
     fn allowed_origins_are_exact_and_secure() {
-        let list = origins(44100, vec!["https://preview.example.net".into()]).unwrap();
+        let list = origins(44100, Some("https://preview.example.net".into())).unwrap();
         assert!(list.contains("https://www.toanwood.com"));
         assert!(list.contains("http://127.0.0.1:44100"));
         assert!(!list.contains("https://toanwood.com.example.net"));
-        assert!(origins(44100, vec!["http://example.net".into()]).is_err());
-        assert!(origins(44100, vec!["https://example.net/path".into()]).is_err());
+        assert!(origins(44100, Some("http://example.net".into())).is_err());
+        assert!(origins(44100, Some("https://example.net/path".into())).is_err());
     }
 }

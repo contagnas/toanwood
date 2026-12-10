@@ -1,0 +1,13 @@
+load("//bazel/rules:rust.bzl", "library", "test")
+
+library(
+    name = "pitch_shift",
+    deps = ["@crates//:rustfft"],
+    visibility = ["//:__pkg__"],
+)
+
+test(
+    name = "pitch_shift_test",
+    crate = ":pitch_shift",
+    size = "small",
+)

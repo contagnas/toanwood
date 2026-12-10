@@ -39,6 +39,11 @@ export const effects: Effect[] = [
   ] },
   { type: "chorus", label: "Chorus", group: "Time", controls: [modRate, mix] },
   { type: "phaser", label: "Phaser", group: "Time", controls: [modRate, feedback, { ...mix, value: .5 }] },
+  { type: "pitch_shift", label: "Pitch Shifter", group: "Time", controls: [
+    { key: "semitones", label: "Semitones", min: -12, max: 12, step: 1, value: 0 },
+    { key: "octaves", label: "Octaves", min: -2, max: 2, step: 1, value: 0 },
+    { ...mix, value: 1 },
+  ] },
   { type: "reverb_room", label: "Room Reverb", group: "Time",
     controls: [{ key: "decay", label: "Decay", min: 0, max: 1, step: .01, value: .5 }, { ...mix, value: .22 }] },
   { type: "splitter", label: "Split", group: "Routing" },

@@ -51,14 +51,33 @@ export const graphSchema = z.object({ nodes: z.array(graphNodeSchema), edges: z.
 export type EffectNode = z.infer<typeof graphNodeSchema>;
 export type EffectEdge = z.infer<typeof graphEdgeSchema>;
 export type EffectGraph = z.infer<typeof graphSchema>;
+export const rigBaselineSchema = z.object({
+  server: z.string(), id: z.string(), name: z.string(), scene: z.number(), digest: z.string(),
+  revision: z.string(),
+});
+export const rigRevisionSchema = z.object({
+  id: z.string(), parent: z.nullable(z.string()), label: z.string(),
+  created_at: z.int().check(z.minimum(0), z.maximum(8_640_000_000_000_000)),
+});
+export const rigHistorySchema = z.object({ current: z.string(), revisions: z.array(rigRevisionSchema) });
+export type RigHistory = z.infer<typeof rigHistorySchema>;
+const browserRevisionSchema = z.extend(rigRevisionSchema, {
+  graph: graphSchema, captures: z.record(z.string(), browserCaptureSchema),
+});
+export const browserHistorySchema = z.extend(rigHistorySchema, { revisions: z.array(browserRevisionSchema) });
 export const browserRigSchema = z.object({
   name: z.string(), graph: graphSchema, captures: z.record(z.string(), browserCaptureSchema),
+  baseline: z.optional(rigBaselineSchema),
+  history: browserHistorySchema,
 });
 export const browserWorkspaceSchema = z.object({
   preset: z.int().check(z.minimum(0)), rigs: z.array(browserRigSchema).check(z.minLength(1)),
 });
+export const savedWorkspaceSchema = z.extend(browserWorkspaceSchema, { storageVersion: z.string() });
 export type BrowserRig = z.infer<typeof browserRigSchema>;
 export type BrowserWorkspace = z.infer<typeof browserWorkspaceSchema>;
+export type SavedBrowserWorkspace = z.infer<typeof savedWorkspaceSchema>;
+
 export type Target = { preset: number; scene: number; node?: string | undefined };
 export type CaptureDestination = Target & {
   node: string;
@@ -129,6 +148,7 @@ interface CommonState extends Target {
   rigs: z.infer<typeof rigNameSchema>[];
   graph: EffectGraph;
   graph_captures: Record<string, Capture>;
+  history?: RigHistory | null | undefined;
   status: string;
   busy: boolean;
   playing: boolean;
@@ -176,6 +196,7 @@ export type SharedControl =
   | { action: "route"; config: AudioConfig }
   | ({ action: "rig" } & Target)
   | (Target & { action: "graph"; graph: EffectGraph; expected_revision?: number | undefined })
+  | (Target & { action: "checkout"; revision: string; expected_revision?: number | undefined })
   | { action: "copy"; preset: number }
   | { action: "rename"; preset: number; name: string };
 
@@ -223,7 +244,7 @@ export const oauthCallbackSchema = z.object({
   error: z.nullable(z.string()), canceled: z.boolean(),
 });
 export const workletStatusSchema = z.union([
-  z.object({ ready: z.literal(true) }),
+  z.object({ ready: z.literal(true), latencyFrames: z.int().check(z.minimum(0)) }),
   z.object({ error: z.string() }),
 ]);
 

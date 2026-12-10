@@ -136,6 +136,11 @@ pub extern "C" fn build_graph() -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn latency_frames() -> usize {
+    with_engine(|engine| engine.graph.as_ref().map_or(0, Graph::latency_frames))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn input_buffer() -> *mut f32 {
     with_engine(|engine| engine.input.as_mut_ptr())
 }

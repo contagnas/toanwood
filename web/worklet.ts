@@ -62,7 +62,7 @@ export class ToanWoodProcessor extends AudioWorkletProcessor {
     try {
       if (!isWorkletOptions(processorOptions)) throw new Error("Invalid ToanWood audio setup.");
       this.engine = prepare(processorOptions);
-      this.port.postMessage({ ready: true });
+      this.port.postMessage({ ready: true, latencyFrames: this.engine.dsp.latency_frames() });
     } catch (error) {
       this.port.postMessage({ error: error instanceof Error ? error.message : String(error) });
     }

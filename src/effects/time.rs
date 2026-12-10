@@ -15,9 +15,16 @@ impl DelayLine {
     }
     pub fn read(&self, delay: f32) -> f32 {
         let delay = delay.clamp(1.0, (self.data.len() - 2) as f32);
-        let a = (self.position + self.data.len() - delay as usize) % self.data.len();
-        let b = (a + self.data.len() - 1) % self.data.len();
-        self.data[a] * (1.0 - delay.fract()) + self.data[b] * delay.fract()
+        let whole = delay as usize;
+        self.sample(whole) * (1.0 - delay.fract()) + self.sample(whole + 1) * delay.fract()
+    }
+    fn sample(&self, delay: usize) -> f32 {
+        let position = if self.position >= delay {
+            self.position - delay
+        } else {
+            self.position + self.data.len() - delay
+        };
+        self.data[position]
     }
     pub fn push(&mut self, x: f32) {
         self.data[self.position] = x;

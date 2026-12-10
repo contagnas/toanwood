@@ -67,11 +67,10 @@ systemd units once. Subsequent deploys reload Caddy when its configuration
 changes and restart it when its executable or CA bundle changes.
 
 ```bash
-TOANWOOD_ALLOWED_ORIGINS=https://preview.example.org nix run . -- serve
+nix run . -- serve --allow-origin https://preview.example.org
 ```
 
-The environment variable accepts comma-separated origins. `--allow-origin` adds
-one origin. Origins include the scheme, host and any nondefault port. The server
+Origins include the scheme, host and any nondefault port. The server
 rejects wildcard origins, paths, public HTTP origins, and unexpected Host
 headers. The listener stays on IPv4 loopback.
 
@@ -94,8 +93,8 @@ directory and kept out of the application URL.
 ## Version 1 endpoints
 
 Paths are relative to `/api/v1`. JSON mutations use
-`Content-Type: application/json`. Successful responses contain JSON. Failures
-include an `error` string. Tabs receive rig, routing, playback, and diagnostic
+`Content-Type: application/json`. Workspace downloads contain binary data.
+Failures include an `error` string. Tabs receive rig, routing, playback, and diagnostic
 snapshots over the WebSocket. The server checks the browser's exact origin at
 upgrade and expects the bearer token as the first text frame. The token stays
 out of the URL. WebSocket snapshots and mutation responses carry a `sequence`
@@ -107,6 +106,8 @@ so a delayed reply cannot replace newer state.
 | `GET /state` | Rig names, scenes, the selected graph and node captures, routing, levels, analysis and scan results |
 | `GET /session` | Verify a previously paired bearer token |
 | `GET /events` (WebSocket) | Authenticated stream of complete state snapshots |
+| `GET /workspace` | Download the shared rigs and captures for use in the browser |
+| `POST /workspace` | Merge browser rigs and captures and return the merged workspace |
 | `GET /devices?backend=default` | Native backend names and the devices for the requested backend |
 | `POST /control` | Apply a control action and return the updated state |
 | `POST /capture?preset=0&scene=0&slot=1&node=amp&name=example.nam` | Import the raw NAM or WAV body into a graph node using `application/octet-stream` |
@@ -126,6 +127,10 @@ acyclic with fixed `__input__` and `__output__` IDs. Each node can include an
 `{x, y}` position. Changes to positions alone keep the playing graph intact.
 Pass the latest `workspace_revision` as `expected_revision` when replacing a
 graph so concurrent edits cannot overwrite newer changes.
+Use `checkout` with `preset`, `scene`, `revision` and `expected_revision` to
+make a saved revision active. State snapshots include the active rig's
+revision IDs, parent IDs, labels and creation times in Unix milliseconds.
+Revisions track audio graph and capture changes. Layout edits save separately.
 Use `node` with imports and catalog operations to target an effect
 instance. Use `slot=1` for NAM, `slot=2` for a cabinet IR, or `slot=3` for
 a reverb IR. To create a node and load its capture in one operation, prefix
@@ -133,6 +138,19 @@ the raw capture with the graph JSON and supply its byte count as `graph_bytes`.
 For a TONE3000 download, pass the optional `graph` in the JSON body.
 The API transmits controls, files and measurements. Guitar capture, DSP and
 playback stay on the machine running the audio server.
+
+An authenticated snapshot advertises `workspace_sync` when the server has a
+persistent workspace. The server keeps its selected rig. Each upload includes
+`rigs` with names, graphs, timestamped histories, capture metadata keyed by
+node ID, and any `baseline` from the last download. The server uses the baseline
+to choose each active revision and retains the original
+parent links from both histories. Capture descriptors reference an entry in
+`files`, a required array of byte lengths for the capture data appended after
+the manifest. Use an empty array when there are no captures. Historical
+snapshots share entries with the active graph. Uploads and downloads start
+with the UTF-8 manifest length as a four-byte little-endian integer. The
+download manifest includes the workspace `revision`, current `preset`
+and `scene`, and `rigs`.
 
 ## Starter tone library
 

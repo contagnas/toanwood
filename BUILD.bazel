@@ -33,6 +33,7 @@ library(
     crate_root = "src/lib.rs",
     compile_data = ["assets/starter-overdrive.nam"] + glob(["tests/data/*"]),
     deps = [
+        "//pitch_shift",
         "@crates//:serde",
         "@crates//:serde_json",
         "@crates//:nam-rs",
@@ -62,6 +63,7 @@ APP_SRCS = [
     "src/main.rs",
     "src/server.rs",
     "src/server/catalog.rs",
+    "src/server/seed.rs",
     "src/session.rs",
     "src/settings.rs",
     "src/tone3000.rs",
@@ -138,5 +140,5 @@ test(
     tags = ["manual", "requires-audio"],
     size = "small",
 )
-rustfmt_test(name = "format_test", targets = [":engine", ":toanwood"], size = "small")
+rustfmt_test(name = "format_test", targets = [":engine", ":toanwood", "//pitch_shift"], size = "small")
 alias(name = "format", actual = "@rules_rust//tools/upstream_wrapper:rustfmt")
