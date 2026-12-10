@@ -31,10 +31,10 @@ The public site uses [Caddy](../deploy/Caddyfile) on Contabo. It serves the
 automatically. Run `nix develop .#deploy` for the GitHub, Contabo, and Porkbun CLIs.
 The hosted OAuth callback is `https://toanwood.com/tone3000-callback.html`.
 
-Pushes to `main` run the tests and build the site, desktop installers, and
+Pushes to `main` build the site, desktop installers, and
 starter-tone catalog tool with Bazel. The production job runs
 `nix run .#deploy-production -- "$RUNNER_TEMP/production.tar.gz" "$GITHUB_SHA"`
-on the verified Bazel archive. Nix packages the site, starter tones, static Caddy
+on the Bazel archive. Nix packages the site, starter tones, static Caddy
 executable and CA bundle, configuration, and service setup files. The command
 checks that the commit is still on the tip of `main` and uses
 `TOANWOOD_DEPLOY_KEY` to upload and activate the bundle on Contabo. The host

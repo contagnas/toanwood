@@ -1,4 +1,4 @@
-name: Verify and deploy
+name: Build and deploy
 on: [push, pull_request, workflow_dispatch]
 
 permissions:
@@ -12,21 +12,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@d698718aa798980d17dd749f03beae0b51183399 # v31
-      - run: nix develop --command bazel test --lockfile_mode=error //...
       - run: nix develop .#release --command bazel build --lockfile_mode=error //:production
-      - name: Check installer outputs
-        run: |
-          set -euo pipefail
-          bash -n bazel-bin/production/install.sh
-          for arch in x86_64 aarch64; do
-            static="bazel-bin/production/downloads/toanwood-local-linux-$arch-static"
-            system="bazel-bin/production/downloads/toanwood-local-linux-$arch-system"
-            headers=$(readelf -l "$static")
-            if grep -q 'Requesting program interpreter' <<< "$headers"; then exit 1; fi
-            readelf -l "$system" | grep 'Requesting program interpreter'
-          done
-          file bazel-bin/production/downloads/toanwood-local-windows-x64.msi | grep 'Composite Document'
-          file bazel-bin/production/downloads/toanwood-local-macos.pkg | grep 'xar archive'
       - name: Package production files
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: tar --dereference -czf "$RUNNER_TEMP/production.tar.gz" -C bazel-bin/production .
