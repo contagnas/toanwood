@@ -1,18 +1,23 @@
 use crate::settings::write_private_json;
+use axum::{
+    Router,
+    http::{HeaderMap, StatusCode, Uri, header},
+    response::{IntoResponse, Response as AxumResponse},
+    routing::get,
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     fmt, fs,
-    io::{BufRead, BufReader, ErrorKind, Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    io::ErrorKind,
+    net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 use toanwood::{
@@ -577,43 +582,57 @@ impl BrowserFlow {
     }
 
     pub fn finish(self, canceled: &AtomicBool) -> Result<Option<(Client, Option<u64>)>> {
-        let deadline = Instant::now() + Duration::from_secs(300);
-        while !canceled.load(Ordering::Relaxed) && Instant::now() < deadline {
-            let (mut stream, _) = match self.listener.accept() {
-                Ok(connection) => connection,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(100));
-                    continue;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(self.listener.try_clone()?)?;
+            let expected = self.state.clone();
+            let host = listener.local_addr()?.to_string();
+            let (requests, mut callbacks) = tokio::sync::mpsc::channel(1);
+            let router = Router::new().route(CALLBACK, get(move |uri: Uri, headers: HeaderMap| async move {
+                let valid_host = headers.get(header::HOST).and_then(|host| host.to_str().ok()) == Some(host.as_str());
+                let callback = Callback::parse(&uri.to_string(), &expected);
+                if let Ok(callback) = callback
+                    && valid_host
+                {
+                    let (send, reply) = tokio::sync::oneshot::channel();
+                    if requests.try_send((callback, send)).is_ok() {
+                        let completed = reply.await.unwrap_or(false);
+                        return if completed {
+                            browser_reply(StatusCode::OK, "text/html", AUTH_COMPLETE)
+                        } else {
+                            browser_reply(StatusCode::BAD_REQUEST, "text/plain", "TONE3000 could not finish. Return to ToanWood to try again.")
+                        };
+                    }
                 }
-                Err(error) => return Err(error.into()),
+                browser_reply(StatusCode::BAD_REQUEST, "text/plain", "This request did not match the ToanWood sign-in.")
+            }));
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).with_graceful_shutdown(async { let _ = stopped.await; }).await
+            });
+            let result = tokio::select! {
+                callback = callbacks.recv() => {
+                    if let Some((callback, reply)) = callback {
+                        let result = self.complete(callback, canceled);
+                        let _ = reply.send(result.is_ok());
+                        result
+                    } else {
+                        Err("The sign-in callback server closed".into())
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(300)) => Err("TONE3000 sign-in timed out".into()),
+                _ = async {
+                    while !canceled.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                } => Ok(None),
             };
-            let Ok(callback) = self.receive(&mut stream) else {
-                browser_reply(
-                    &mut stream,
-                    "400 Bad Request",
-                    "text/plain",
-                    "This request did not match the ToanWood sign-in.",
-                );
-                continue;
-            };
-            let result = self.complete(callback, canceled);
-            if result.is_ok() {
-                browser_reply(&mut stream, "200 OK", "text/html", AUTH_COMPLETE);
-            } else {
-                browser_reply(
-                    &mut stream,
-                    "400 Bad Request",
-                    "text/plain",
-                    "TONE3000 could not finish. Return to ToanWood to try again.",
-                );
-            }
-            return result;
-        }
-        if canceled.load(Ordering::Relaxed) {
-            Ok(None)
-        } else {
-            Err("TONE3000 sign-in timed out".into())
-        }
+            let _ = stop.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
+            result
+        })
     }
 
     fn complete(
@@ -643,45 +662,26 @@ impl BrowserFlow {
         )?;
         Ok(Some((Client::new(self.key, agent, tokens), callback.tone)))
     }
-
-    fn receive(&self, stream: &mut TcpStream) -> Result<Callback> {
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        let mut input = BufReader::new(stream.take(8 * 1024));
-        let mut line = String::new();
-        let length = input.read_line(&mut line)?;
-        if length == 0 || !line.ends_with('\n') {
-            return Err("Invalid sign-in callback".into());
-        }
-        // Consume the headers before replying so closing the stream cannot reset
-        // a client whose request arrived in more than one TCP segment.
-        let mut header = Vec::new();
-        loop {
-            if input.read_until(b'\n', &mut header)? == 0 {
-                return Err("Incomplete sign-in callback".into());
-            }
-            if header == b"\r\n" || header == b"\n" {
-                break;
-            }
-            header.clear();
-        }
-        let mut request = line.split_ascii_whitespace();
-        match (request.next(), request.next(), request.next()) {
-            (Some("GET"), Some(target), Some("HTTP/1.1" | "HTTP/1.0")) => {
-                Callback::parse(target, &self.state)
-            }
-            _ => Err("Invalid sign-in callback".into()),
-        }
-    }
 }
 
-fn browser_reply(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
-    let _ = write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; frame-ancestors 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+fn browser_reply(status: StatusCode, content_type: &str, body: &'static str) -> AxumResponse {
+    (
+        status,
+        [
+            (
+                header::CONTENT_TYPE,
+                format!("{content_type}; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, "no-store".into()),
+            (header::REFERRER_POLICY, "no-referrer".into()),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'unsafe-inline'; frame-ancestors 'none'".into(),
+            ),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 struct Callback {
@@ -739,6 +739,11 @@ fn public_https(url: &Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        thread,
+    };
 
     #[test]
     fn sign_in_does_not_open_the_tone_picker() {
@@ -806,7 +811,7 @@ mod tests {
                 .unwrap();
             write!(
                 client,
-                "GET {CALLBACK}?state={state}&canceled=true HTTP/1.1\r\nHost: {address}\r\n\r\n"
+                "GET {CALLBACK}?state={state}&canceled=true HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
             )
             .unwrap();
             let mut response = String::new();
@@ -818,7 +823,11 @@ mod tests {
         assert!(!invalid.contains("window.close()"));
         let complete = request(&state);
         assert!(complete.starts_with("HTTP/1.1 200"));
-        assert!(complete.contains("Content-Type: text/html"));
+        assert!(
+            complete
+                .to_ascii_lowercase()
+                .contains("content-type: text/html")
+        );
         assert!(complete.contains("window.close()"));
         assert!(!complete.contains(&state));
         assert!(worker.join().unwrap().is_none());
