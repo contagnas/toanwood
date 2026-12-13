@@ -41,7 +41,7 @@ impl Effect {
         let kind = n.kind.as_str();
         Ok(match kind {
             "input" | "output" | "gain" => Self::Gain(db(n.p("gainDb", 0.0))),
-            "splitter" | "mixer" => Self::Gain(1.0),
+            "splitter" | "mixer" | "ab_switch" | "ab_select" => Self::Gain(1.0),
             "nam" => Self::Neural(Box::new(neural::Neural::with_input(
                 n, library, mono, nam_budget,
             )?)),

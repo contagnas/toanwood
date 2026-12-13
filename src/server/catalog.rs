@@ -41,6 +41,10 @@ struct State {
 
 impl State {
     fn poll(&mut self, store: Option<&LoginStore>) {
+        if self.account.as_ref().is_some_and(|account| account.client.expired()) {
+            self.account = None;
+            self.selected_tone = None;
+        }
         let Some(pending) = &self.pending else { return };
         match pending.result.try_recv() {
             Ok(result) => {
@@ -254,7 +258,9 @@ impl Catalog {
             (Method::GET, "/catalog/trending") => {
                 let (client, busy) = self.account_client();
                 match client {
-                    Some(client) => Ok(serde_json::to_value(client.trending()?)?),
+                    Some(client) => Ok(serde_json::to_value(
+                        client.trending(params.get("gear").map(String::as_str))?,
+                    )?),
                     None => Ok(json!({"data": [], "busy": busy})),
                 }
             }

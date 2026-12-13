@@ -19,6 +19,7 @@
           # Compiler and SDK discovery still has no host programs on PATH.
           toolPath = pkgs.lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.gnugrep pkgs.gnused pkgs.findutils ];
           nativeTestRunner = pkgs.writeShellScript "toanwood-native-test-runner" ''
+            export PIPEWIRE_LATENCY="''${PIPEWIRE_LATENCY:-128/48000}"
             if ${pkgs.binutils-unwrapped}/bin/readelf -l "$1" 2>/dev/null \
               | ${pkgs.gnugrep}/bin/grep -q 'Requesting program interpreter:'; then
               exec ${pkgs.stdenv.cc.bintools.dynamicLinker} \
@@ -50,13 +51,6 @@
           bazel = bazelFor pkgs;
           developmentShell = appleSdk: pkgs.mkShell ({
             packages = [ bazel ];
-            shellHook = ''
-              ${nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-                # A per-client latency request, not a forced/global quantum.
-                # Respect explicit user/server settings.
-                export PIPEWIRE_LATENCY="''${PIPEWIRE_LATENCY:-128/48000}"
-              ''}
-            '';
           } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             LD_LIBRARY_PATH = nixpkgs.lib.makeLibraryPath runtimeLibraries;
           } // nixpkgs.lib.optionalAttrs (appleSdk != null) {
@@ -108,7 +102,6 @@
             text = ''
               ${nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                 export LD_LIBRARY_PATH=${nixpkgs.lib.makeLibraryPath (runtimeLibrariesFor pkgs)}
-                export PIPEWIRE_LATENCY="''${PIPEWIRE_LATENCY:-128/48000}"
               ''}
               ${nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
                 export TOANWOOD_APPLE_SDK=${pkgs.apple-sdk_15.sdkroot}

@@ -56,13 +56,6 @@ impl AudioSettings {
         } else {
             error = Some("No user configuration directory is available.".into());
         }
-        if let Err(err) = saved.config.validate() {
-            saved.config = Config::default();
-            has_saved_routing = false;
-            error = Some(format!(
-                "Saved audio routing was invalid. Using defaults. {err}"
-            ));
-        }
         if !(-36.0..=24.0).contains(&saved.input_db) {
             saved.input_db = 0.0;
         }
@@ -76,6 +69,17 @@ impl AudioSettings {
             has_saved_routing,
             dirty: false,
             error,
+        }
+    }
+
+    pub fn validate_routing(&mut self) {
+        if let Err(err) = self.saved.config.validate() {
+            self.saved.config = Config::default();
+            self.observed.config.clone_from(&self.saved.config);
+            self.has_saved_routing = false;
+            self.error = Some(format!(
+                "Saved audio routing was invalid. Using defaults. {err}"
+            ));
         }
     }
 
@@ -241,7 +245,8 @@ mod tests {
             br#"{"config": {"input_channels": 0}, "input_db": 0, "output_db": -12}"#,
         )
         .unwrap();
-        let invalid = AudioSettings::open(Some(path.clone()));
+        let mut invalid = AudioSettings::open(Some(path.clone()));
+        invalid.validate_routing();
         assert!(invalid.error.is_some());
         assert!(!invalid.has_saved_routing());
 

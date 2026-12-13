@@ -22,6 +22,12 @@ The Linux installer checks shared-library compatibility before downloading one
 build. The system build supports ALSA, JACK, and PulseAudio. The static build
 uses PulseAudio, including PipeWire's PulseAudio service.
 
+With PipeWire's JACK backend, ToanWood requests 128 frames at 48 kHz by
+default. It reads the saved buffer request at startup. `--buffer-frames`
+overrides that setting for one launch, and an explicit `PIPEWIRE_LATENCY`
+takes precedence for PipeWire. The audio panel reports the callback size
+negotiated by the audio server.
+
 After installation, choose **Connect local audio** on toanwood.com. Allow the
 browser to open ToanWood Local if prompted, then choose **Pair local audio** to
 approve the connection the first time. The local UI is also available at
@@ -41,18 +47,21 @@ Use the sidebar search to find effects by name, category, or capture variant.
 Drag an effect onto a cable to insert it between its endpoints. Adding another
 effect replaces the last addition until you interact with it. Connect the right port of
 one effect to the left port of the next to route audio from **Guitar input** to
-**Audio output**. A node can feed multiple branches. Use a **Mixer** to recombine
+**Audio output**. Use the **A/B Pedal** under **Routing** to select input A or B
+for a single output. It starts on A and passes through A when bypassed. A node
+can feed multiple branches. Use a **Mixer** to recombine
 them. Adjust or bypass each effect directly on its node. Drag the panel dividers
 to resize the **Effects** and **Audio settings** panels. Use the bottom bar for
 volume and live diagnostics.
 
 Click or drag a capture from **NAM** in the sidebar, or choose **Import NAM**
 to add your own. Find cabinet and reverb captures under **IR** in the sidebar,
-or use **Import IR** to add a WAV. Only the selected variant downloads. Open
-**TONE3000** in the sidebar to browse NAM and IR captures together. Choose a
-variant and click **Demo** to hear it while keeping the catalog open, or **Select**
-to load it and close the catalog. Closing the catalog keeps your last demo in the rig. Use
-**Search on TONE3000** to open the full picker.
+or use **Import IR** to add a WAV. The **TONE3000** button opens sign-in when
+you’re disconnected and the website’s tone chooser when you’re signed in.
+The NAM and IR sections show up to 10 compatible trending tones per TONE3000
+gear category. Click a tone in the sidebar or select it on the website to load
+its first compatible variant into the graph. Imported tones also appear in the
+sidebar, and you can change the variant on the graph node.
 
 Both audio modes save graphs, captures, and audio settings automatically.
 **New rig** copies the selected rig and **Rename** changes its name. On Linux, local rigs

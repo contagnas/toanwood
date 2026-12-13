@@ -5,10 +5,11 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/style.css";
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { TrendingTones, VariantSelect } from "./catalog.tsx";
-import { canConnect, definition, edgeId, effects, INPUT, makeEffect, moveEffect, NAM_SLOT, OUTPUT, removeEffects, signalPath, splitCable, touchesNode, wire } from "./effect-graph.ts";
+import { CatalogAccount, findToneModel, VariantSelect, type CatalogTone, type useToneLibrary } from "./catalog.tsx";
+import { canConnect, definition, edgeId, effects, INPUT, makeEffect, moveEffect, NAM_SLOT, OUTPUT, ports, removeEffects, signalPath, splitCable, touchesNode, wire, type PortDirection } from "./effect-graph.ts";
 import { CaptureLibrary, CAPTURE_DRAG_TYPE, findStarterTone, StarterVariantSelect, useStarterCatalog, type CaptureChoice } from "./starter-tones.tsx";
-import type { CaptureDestination, ControlHandler, EffectEdge, EffectGraph, EffectNode, Engine, EngineState, Perform, Slot, Tone } from "./types.ts";
+import { captureSlot } from "./tone3000.ts";
+import type { ControlHandler, EffectEdge, EffectGraph, EffectNode, Engine, EngineState, Model, Perform, Tone } from "./types.ts";
 import { Workspace } from "./workspace.tsx";
 
 const effectMime = "application/x-toanwood-effect";
@@ -19,11 +20,8 @@ type Selection = { node: string } | { edge: string } | null;
 type DropPoint = { position: XYPosition; edge: string | null };
 type CableDrag = { node: string | null };
 type Provisional = { id: string; split?: EffectEdge | undefined };
-export type CatalogTarget = {
-  target(title: string, slot: Slot): CaptureDestination;
-  initialTone?: Tone | undefined;
-  onApplied?: (() => void) | undefined;
-};
+type LoadedCapture = Pick<CaptureChoice, "title" | "slot" | "starterVariant"> &
+  ({ file: File } | { tone: Tone; model: Model });
 
 interface GraphActions {
   engine: Engine;
@@ -56,6 +54,23 @@ function nodeWidth(node: EffectNode) {
   return definition(node)?.slot === undefined ? 216 : 272;
 }
 
+function selectedAbPort(node: EffectNode, direction: PortDirection) {
+  return (node.params[direction] ?? 0) > 0.5 ? 1 : 0;
+}
+
+function PortHandles({ node, direction }: { node: EffectNode; direction: PortDirection }) {
+  const input = direction === "input";
+  const name = input ? "Input" : "Output";
+  const active = definition(node)?.switchPort === direction ? (node.enabled ? selectedAbPort(node, direction) : 0) : undefined;
+  const labels = ports(node, direction);
+  return labels.map((label, port) => <Handle key={port} className={label ? "named-port" : undefined}
+    type={input ? "target" : "source"} position={input ? Position.Left : Position.Right} id={String(port)}
+    aria-label={label && label !== name ? `${name} ${label}` : `${name} port${labels.length > 1 ? ` ${port + 1}` : ""}`}
+    data-active={active === undefined ? undefined : port === active} style={{ top: `${(port + 1) * 100 / (labels.length + 1)}%` }}>
+    {label && <span aria-hidden="true">{label}</span>}
+  </Handle>);
+}
+
 function GraphNode({ id, data, selected }: NodeProps<FlowNode>) {
   const node = data.effect;
   const actions = useContext(Actions);
@@ -66,14 +81,10 @@ function GraphNode({ id, data, selected }: NodeProps<FlowNode>) {
   const starter = actions && effect?.slot !== undefined ? findStarterTone(actions.starterCatalog, effect.slot, node.starterVariant) : undefined;
   const label = io ? id === INPUT ? "Guitar input" : "Audio output"
     : starter?.title || capture?.source?.title || captureName || effect?.label || node.label || node.type;
-  const ports = node.type === "mixer" ? 4 : 1;
   return <article className="flow-effect" aria-label={label} data-group={io ? "Audio I/O" : effect?.group ?? "Effect"}
     data-bypassed={!node.enabled} data-selected={selected}
     onPointerDownCapture={() => actions?.interact(id)} onFocusCapture={() => actions?.interact(id)}>
-    {id !== INPUT && Array.from({ length: ports }, (_, i) =>
-      <Handle key={i} type="target" id={String(i)} position={Position.Left}
-        aria-label={ports === 1 ? "Input port" : `Input port ${i + 1}`}
-        style={{ top: `${(i + 1) * 100 / (ports + 1)}%` }} />)}
+    <PortHandles node={node} direction="input" />
     <header className="flow-effect-header">
       <div className="flow-effect-title"><strong>{label}</strong>
         {!io && (actions && !actions.signalNodes.has(id) ? <span className="flow-bypassed">Off signal path</span>
@@ -81,7 +92,7 @@ function GraphNode({ id, data, selected }: NodeProps<FlowNode>) {
       {effect?.slot !== undefined && !capture && <p className="flow-effect-detail">No file loaded</p>}
     </header>
     {!io && actions && <EffectSettings node={node} label={label} starter={starter} actions={actions} />}
-    {id !== OUTPUT && <Handle type="source" id="0" position={Position.Right} aria-label="Output port" />}
+    <PortHandles node={node} direction="output" />
   </article>;
 }
 
@@ -184,13 +195,21 @@ function EffectSettings({ node, label, starter, actions }: {
   const capture = state.graph_captures[node.id];
   const source = capture?.source;
   const disabled = state.busy;
-  const showSettings = capture?.size || source?.modelId !== undefined || (starter && starter.variants.length > 1) || Boolean(effect?.controls?.length);
+  const switchPort = effect?.switchPort;
+  const showSettings = switchPort || capture?.size || source?.modelId !== undefined ||
+    (starter && starter.variants.length > 1) || Boolean(effect?.controls?.length);
   function setParameter(name: string, value: number) {
     if (node.params[name] === value) return;
     update({ ...node, params: { ...node.params, [name]: value } });
   }
   return <div className="effect-settings nodrag nopan nowheel">
     {showSettings && <div className="effect-settings-body">
+      {switchPort && <div className="ab-select" data-side={switchPort} role="group" aria-label={`Active ${switchPort}`}>
+        {switchPort === "output" && <span>Output</span>}
+        {ports(node, switchPort).map((name, port) => <button type="button" key={port} aria-pressed={selectedAbPort(node, switchPort) === port}
+          disabled={disabled} onClick={() => { if (selectedAbPort(node, switchPort) !== port) setParameter(switchPort, port); }}>{name ?? port + 1}</button>)}
+        {switchPort === "input" && <span>Input</span>}
+      </div>}
       {slot !== undefined && <>
         {starter && node.starterVariant && <StarterVariantSelect engine={engine} target={target} tone={starter}
           slot={slot} sha256={node.starterVariant} disabled={disabled} perform={perform} />}
@@ -226,12 +245,10 @@ function EffectSettings({ node, label, starter, actions }: {
   </div>;
 }
 
-function Editor({ engine, state, control, perform, paletteOpen, closePalette, settings, openCatalog, trendingTones, trendingStatus }: {
+function Editor({ engine, state, control, perform, paletteOpen, closePalette, settings, toneLibrary }: {
   engine: Engine; state: EngineState; control: ControlHandler; perform: Perform;
   paletteOpen: boolean; closePalette(): void; settings?: ReactNode;
-  openCatalog(target: CatalogTarget): void;
-  trendingTones: Tone[];
-  trendingStatus?: ReactNode;
+  toneLibrary: ReturnType<typeof useToneLibrary>;
 }) {
   const graph = state.graph;
   const [selection, select] = useState<Selection>(null);
@@ -249,6 +266,7 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
   const irSlot = useRef<2 | 3>(2);
   const [chooseIr, setChooseIr] = useState(false);
   const [loadingCapture, setLoadingCapture] = useState(false);
+  const [authorizing, setAuthorizing] = useState(false);
   const pendingSliders = useRef(new Map<string, EffectNode["params"]>());
   const [sliderValues, setSliderValues] = useState<ReadonlyMap<string, EffectNode["params"]>>(pendingSliders.current);
   const sendingSliders = useRef(false);
@@ -336,10 +354,11 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
     if (!sendingSliders.current) void sendSliders();
   }
 
-  function placement(type: string, drop?: DropPoint, id = crypto.randomUUID()) {
+  function placement(type: string, drop?: DropPoint) {
     const draft = recent.current;
     const base = withoutProvisional(graph, draft);
-    if (busy || adding.current || base.nodes.length >= 256) return;
+    if (base.nodes.length >= 256) return;
+    const id = crypto.randomUUID();
     const previous = draft ? graph.nodes.find(node => node.id === draft.id) : undefined;
     const split = draft?.split;
     const restored = previous && split ? base.edges.find(edge => edgeId(edge) === edgeId(split)) : undefined;
@@ -380,6 +399,7 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
   }
 
   function add(type: string, drop?: DropPoint) {
+    if (busy || adding.current) return;
     const planned = placement(type, drop);
     if (!planned) return;
     const previous = recent.current;
@@ -394,35 +414,55 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
     if (paletteOpen) closePalette();
   }
 
-  function addCapture(choice: CaptureChoice, drop?: DropPoint) {
-    const planned = placement(captureTypes[choice.slot], drop);
-    if (!planned || captureRequest.current) return;
+  function placeCapture(load: (signal: AbortSignal) => Promise<LoadedCapture | null>, drop?: DropPoint) {
+    if (busy || adding.current || captureRequest.current) return;
     const request = new AbortController();
-    const previous = recent.current;
     captureRequest.current = request;
     adding.current = true;
     setLoadingCapture(true);
-    planned.node.label = choice.title;
-    if (choice.starterVariant) planned.node.starterVariant = choice.starterVariant;
-    if (paletteOpen) closePalette();
     void perform(async () => {
       try {
-        const file = await choice.load(request.signal);
+        const choice = await load(request.signal);
         request.signal.throwIfAborted();
+        if (!choice) return;
+        const current = engine.store.get();
+        if (current.preset !== target.preset || current.scene !== target.scene ||
+          (current.graph !== graph && JSON.stringify(current.graph) !== JSON.stringify(graph))) {
+          throw new Error("The graph changed while loading the capture.");
+        }
+        const planned = placement(captureTypes[choice.slot], drop);
+        if (!planned) throw new Error("Could not place a capture effect in this graph.");
+        planned.node.label = choice.title;
+        if (choice.starterVariant) planned.node.starterVariant = choice.starterVariant;
         if (!drop) fitAfterAdd.current = planned.node.id;
-        select({ node: planned.node.id });
-        recent.current = drop && planned.draft.split ? null : planned.draft;
-        await engine.importFile(choice.slot, file, { ...target, node: planned.node.id, graph: planned.next,
-          expected_revision: expectedRevision }, request.signal);
+        const destination = { ...target, node: planned.node.id, graph: planned.next,
+          expected_revision: current.kind === "native" ? current.workspace_revision : undefined };
+        try {
+          if ("tone" in choice) await engine.applyTone(choice.slot, choice.tone, choice.model, destination, request.signal);
+          else await engine.importFile(choice.slot, choice.file, destination, request.signal);
+        } finally {
+          if (!engine.store.get().graph_captures[planned.node.id]) {
+            if (fitAfterAdd.current === planned.node.id) fitAfterAdd.current = null;
+          } else {
+            select({ node: planned.node.id });
+            recent.current = "tone" in choice || (drop && planned.draft.split) ? null : planned.draft;
+            if ("tone" in choice) toneLibrary.remember(choice.tone, choice.model);
+            if (paletteOpen) closePalette();
+          }
+        }
       } catch (error) {
         if (!request.signal.aborted) throw error;
       } finally {
-        if (!engine.store.get().graph.nodes.some(node => node.id === planned.node.id)) recent.current = previous;
         captureRequest.current = null;
         adding.current = false;
-        if (!request.signal.aborted) setLoadingCapture(false);
+        setLoadingCapture(false);
       }
     });
+  }
+
+  function addCapture(choice: CaptureChoice, drop?: DropPoint) {
+    const { load, ...capture } = choice;
+    placeCapture(async signal => ({ ...capture, file: await load(signal) }), drop);
   }
 
   function importCapture(input: HTMLInputElement, slot: CaptureChoice["slot"]) {
@@ -437,32 +477,27 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
     irFile.current?.click();
   }
 
-  function browseCapture(initialTone?: Tone) {
-    const id = crypto.randomUUID();
-    let draft: Provisional | undefined;
-    if (paletteOpen) closePalette();
-    openCatalog({ initialTone, target: (title, slot) => {
-      const current = engine.store.get();
-      if (current.preset !== target.preset || current.scene !== target.scene) throw new Error("The selected rig changed.");
-      const destination = { ...target, node: id, expected_revision: current.kind === "native" ? current.workspace_revision : undefined };
-      const demo = current.graph.nodes.find(node => node.id === id);
-      if (demo) {
-        if (demo.type === captureTypes[slot]) return destination;
-        const replacement = makeEffect(captureTypes[slot], id, demo.position?.x ?? 0, demo.position?.y ?? 0);
-        if (!replacement) throw new Error("Could not place a capture effect in this graph.");
-        replacement.label = title;
-        replacement.enabled = demo.enabled;
-        return { ...destination, graph: { ...current.graph, nodes: current.graph.nodes.map(node => node === demo ? replacement : node) } };
+  function addTone(entry?: CatalogTone) {
+    placeCapture(async signal => {
+      const service = engine.catalog;
+      if (!entry || !toneLibrary.user) {
+        setAuthorizing(true);
+        let id: number | null;
+        try { id = await service.authorize(signal); }
+        finally { setAuthorizing(false); }
+        signal.throwIfAborted();
+        if (id === null) {
+          toneLibrary.refresh();
+          return null;
+        }
+        entry = { tone: await service.tone(id, signal) };
       }
-      if (JSON.stringify(current.graph) !== JSON.stringify(graph)) throw new Error("The graph changed while browsing tones.");
-      const planned = placement(captureTypes[slot], undefined, id);
-      if (!planned) throw new Error("Could not place a capture effect in this graph.");
-      planned.node.label = title;
-      draft = planned.draft;
-      fitAfterAdd.current = id;
-      select({ node: id });
-      return { ...destination, graph: planned.next };
-    }, onApplied: () => { if (draft) recent.current = draft; draft = undefined; } });
+      const { tone } = entry;
+      const slot = captureSlot(tone);
+      if (slot === undefined) throw new Error("Choose a NAM capture, cabinet IR, or reverb IR.");
+      const model = await findToneModel(service, entry, signal);
+      return { slot, title: tone.title, tone, model };
+    });
   }
 
   function drop(event: DragEvent<HTMLElement>) {
@@ -476,8 +511,8 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
     } else add(event.dataTransfer.getData(effectMime), point);
   }
 
-  function isConnectionAllowed({ source, target, targetHandle }: Connection | Edge) {
-    return !busy && canConnect(graph, source, target, Number(targetHandle ?? 0));
+  function isConnectionAllowed({ source, target, sourceHandle, targetHandle }: Connection | Edge) {
+    return !busy && canConnect(graph, source, target, Number(targetHandle ?? 0), Number(sourceHandle ?? 0));
   }
 
   function canInsertNode(node: FlowNode, dragged: FlowNode[]) {
@@ -532,16 +567,22 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
         <button type="button" disabled={busy} onClick={() => namFile.current?.click()}>Import NAM</button>
         <button type="button" disabled={busy} aria-expanded={chooseIr} aria-controls="ir-import-options"
           onClick={() => setChooseIr(open => !open)}>Import IR</button>
-        <button type="button" disabled={busy} onClick={() => browseCapture()}>TONE3000</button>
+        <button type="button" disabled={busy} onClick={() => addTone()}>TONE3000</button>
+        {authorizing && <button type="button" onClick={() => captureRequest.current?.abort()}>Cancel TONE3000</button>}
       </div>
       <div className="effects-actions" id="ir-import-options" role="group" aria-label="Import IR as" hidden={!chooseIr}>
         <button type="button" disabled={busy} onClick={() => pickIr(2)}>Cabinet IR</button>
         <button type="button" disabled={busy} onClick={() => pickIr(3)}>Reverb IR</button>
       </div>
       <div className="palette-groups">
-        {trendingStatus}
-        <TrendingTones tones={trendingTones} query={query} busy={busy} open={browseCapture} />
+        {toneLibrary.user && <CatalogAccount user={toneLibrary.user} busy={busy} signout={() => void perform(async () => {
+          await engine.catalog.signout();
+          toneLibrary.refresh();
+        })} />}
+        {toneLibrary.error && <p className="stage-note" role="status">{toneLibrary.error}{" "}
+          <button type="button" onClick={toneLibrary.refresh}>Retry</button></p>}
         <CaptureLibrary query={query} busy={busy} add={addCapture} catalog={starterCatalog} retry={retryStarters}
+          catalogTones={toneLibrary.entries} addTone={addTone}
           drag={(choice, event) => {
             draggingCapture.current = choice;
             event.dataTransfer.setData(CAPTURE_DRAG_TYPE, choice.title);
@@ -604,7 +645,8 @@ function Editor({ engine, state, control, perform, paletteOpen, closePalette, se
             if (isConnectionAllowed(connection)) {
               interact(connection.source);
               interact(connection.target);
-              void save({ ...graph, edges: [...graph.edges, wire(connection.source, connection.target, Number(connection.targetHandle ?? 0))] });
+              const edge = wire(connection.source, connection.target, Number(connection.targetHandle ?? 0), Number(connection.sourceHandle ?? 0));
+              void save({ ...graph, edges: [...graph.edges, edge] });
             }
           }}
           isValidConnection={isConnectionAllowed}>

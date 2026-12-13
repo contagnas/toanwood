@@ -226,6 +226,7 @@ struct Session {
     issued: Instant,
     store: Option<LoginStore>,
     login_error: Option<String>,
+    expired: bool,
 }
 
 impl Session {
@@ -247,10 +248,11 @@ impl Session {
                 Ok(())
             }
             Err(error) => {
-                if error.is::<ExpiredSignIn>()
-                    && let Some(store) = self.store.take()
-                {
-                    let _ = forget_expired(&store, &self.tokens.refresh_token);
+                if error.is::<ExpiredSignIn>() {
+                    self.expired = true;
+                    if let Some(store) = self.store.take() {
+                        let _ = forget_expired(&store, &self.tokens.refresh_token);
+                    }
                 }
                 Err(error)
             }
@@ -275,6 +277,7 @@ impl Client {
                 issued: Instant::now(),
                 store: None,
                 login_error: None,
+                expired: false,
             })),
         }
     }
@@ -325,17 +328,27 @@ impl Client {
         self.session.try_lock().ok()?.login_error.clone()
     }
 
+    pub fn expired(&self) -> bool {
+        self.session.try_lock().is_ok_and(|session| session.expired)
+    }
+
     pub fn user(&self) -> Result<User> {
         self.get("/user")
     }
-    pub fn trending(&self) -> Result<Page<Tone>> {
-        self.get("/tones/trending")
+    pub fn trending(&self, gear: Option<&str>) -> Result<Page<Tone>> {
+        match gear {
+            None | Some("") => self.get("/tones/trending"),
+            Some(gear @ ("amp" | "amp-cab" | "pedal" | "outboard" | "cab" | "space" | "experimental")) => {
+                self.get(&format!("/tones/trending?gear={gear}"))
+            }
+            _ => Err("Unknown TONE3000 gear category".into()),
+        }
     }
     pub fn feed(&self, feed: Feed, page: usize, slot: Option<RigSlot>) -> Result<Page<Tone>> {
         let mut result: Page<Tone> = if let (Feed::Trending, Some(slot)) = (feed, slot) {
             let mut data = Vec::new();
             for gear in catalog_gears(slot) {
-                let response: Page<Tone> = self.get(&format!("/tones/trending?gear={gear}"))?;
+                let response = self.trending(Some(gear))?;
                 data.extend(response.data);
             }
             Page {
@@ -416,6 +429,9 @@ impl Client {
                 .session
                 .lock()
                 .map_err(|_| "TONE3000 session stopped")?;
+            if session.expired {
+                return Err(ExpiredSignIn.into());
+            }
             if session.issued.elapsed().as_secs() >= session.tokens.expires_in.saturating_sub(30) {
                 session.refresh(&self.agent, &self.key)?;
             }

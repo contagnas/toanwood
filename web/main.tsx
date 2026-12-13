@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Catalog } from "./catalog.tsx";
+import { useToneLibrary } from "./catalog.tsx";
 import { createBrowserEngine } from "./browser.ts";
 import { loadRig, saveMergedRig } from "./storage.ts";
 import { connectFromPopup, createNativeEngine, findLocalServer, LocalAudioUnavailable, waitForLocalServer, type PairedConnection } from "./local-server.ts";
-import { GraphEditor, type CatalogTarget } from "./graph-editor.tsx";
+import { GraphEditor } from "./graph-editor.tsx";
 
 import {
   errorMessage, type AnalysisState, type AudioConfig,
-  type ControlHandler, type Engine, type EngineState, type EngineTelemetry, type InputDevice, type Levels, type RigHistory, type Task, type Tone,
+  type ControlHandler, type Engine, type EngineState, type EngineTelemetry, type InputDevice, type Levels, type RigHistory, type Task,
 } from "./types.ts";
 
 type LocalSetup = "starting" | "ready" | "unavailable" | null;
@@ -332,25 +332,10 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
   engine: Engine; connect(): Promise<void>; connecting: boolean; connectionError: string; localSetup: LocalSetup;
 }) {
   const state = useSyncExternalStore<EngineState>(engine.store.subscribe, engine.store.get);
-  const [catalog, setCatalog] = useState<CatalogTarget | null>(null);
-  const [trending, setTrending] = useState<{ tones: Tone[]; error?: string }>({ tones: [] });
-  const [catalogRevision, setCatalogRevision] = useState(0);
+  const toneLibrary = useToneLibrary(engine.catalog);
   const [audioOpen, setAudioOpen] = useState(() => window.matchMedia("(min-width: 1000px)").matches);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => {
-    const request = new AbortController();
-    void engine.catalog.trending(request.signal).then(tones => {
-      if (!request.signal.aborted) setTrending({ tones });
-    }).catch(error => {
-      if (!request.signal.aborted) setTrending({ tones: [], error: errorMessage(error) });
-    });
-    return () => request.abort();
-  }, [engine, catalogRevision]);
-  function refreshTrending() {
-    setTrending({ tones: [] });
-    setCatalogRevision(revision => revision + 1);
-  }
   const perform = useCallback(async (task: Task) => {
     setError("");
     try { await task(); } catch (error) { setError(errorMessage(error)); }
@@ -394,11 +379,7 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
       </div>
     </TopBar>
     <GraphEditor key={`${state.preset}:${state.scene}`} engine={engine} state={state} control={control} perform={perform}
-      openCatalog={setCatalog} paletteOpen={paletteOpen} closePalette={() => setPaletteOpen(false)}
-      trendingTones={trending.tones} trendingStatus={trending.error && <p className="stage-note" role="status">
-        Could not load TONE3000 trending tones.{" "}
-        <button type="button" onClick={refreshTrending}>Retry</button>
-      </p>}
+      toneLibrary={toneLibrary} paletteOpen={paletteOpen} closePalette={() => setPaletteOpen(false)}
       settings={audioOpen && <AudioSetup state={state} control={control} engine={engine} close={() => setAudioOpen(false)} />} />
     <StatusBar state={state} engine={engine} control={control}>
       {(problem || progress) && <div className={problem ? "status-warning" : undefined}
@@ -407,7 +388,6 @@ function EngineView({ engine, connect, connecting, connectionError, localSetup }
       {state.kind === "browser" && localSetup === "unavailable" &&
         <a href="https://toanwood.com/downloads/" target="_blank" rel="noreferrer">Download ToanWood Local</a>}
     </StatusBar>
-    {catalog && <Catalog {...catalog} engine={engine} onClose={() => setCatalog(null)} onAccountChange={refreshTrending} />}
   </>;
 }
 
@@ -530,7 +510,7 @@ function App() {
     : <><TopBar /><main className="pair-page">
       {available ? <section className="setup">
         <h1>Local audio available</h1>
-        <div className="catalog-actions">
+        <div className="pair-actions">
           <button className="primary" disabled={connecting} onClick={connect}>Connect local audio</button>
           <button disabled={connecting} onClick={() => { setLocalSetup("ready"); void switchTo(null); }}>Use browser audio</button>
         </div>

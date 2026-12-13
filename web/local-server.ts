@@ -3,11 +3,12 @@ import {
   activeRigSchema, analysisSchema, apiErrorSchema, catalogPage, configSchema, defaultConfig, errorMessage,
   graphSchema, levelsSchema, metersSchema, modelSchema, namSizeSchema, pairingMessageSchema, parseStored, queryParams, rigBaselineSchema, rigHistorySchema, rigNameSchema, rigRevisionSchema,
   tokenSchema, toneSchema, userSchema,
-  type BrowserRig, type BrowserWorkspace, type SavedBrowserWorkspace, type CaptureDestination, type CatalogSelection, type CatalogService, type LevelChanges, type NativeControl, type NativeEngine, type NativeEngineState, type NativeTelemetry, type Query,
+  type BrowserRig, type BrowserWorkspace, type SavedBrowserWorkspace, type CaptureDestination, type CatalogService, type LevelChanges, type NativeControl, type NativeEngine, type NativeEngineState, type NativeTelemetry, type Query,
   type SharedControl, type Slot,
 } from "./types.ts";
 import { createStore } from "./store.ts";
 import { directGraph } from "./effect-graph.ts";
+import { matchesTrendingGear } from "./tone3000.ts";
 
 const LOOPBACK = "http://127.0.0.1:44100";
 const TOKEN_KEY = "toanwood.local-audio";
@@ -36,7 +37,7 @@ function rememberToken(origin: string, token: string) {
 
 interface RequestOptions {
   token?: string;
-  data?: SharedControl | NativeControl | { action: "play" } | CatalogSelection
+  data?: SharedControl | NativeControl | { action: "play" } | { architecture: "2" }
     | (CaptureDestination & { slot: Slot; tone: number; model: number; expected_model?: number | undefined }) | Record<string, never>;
   file?: Blob;
   signal?: AbortSignal;
@@ -550,43 +551,63 @@ export function createNativeEngine(
     });
   }
 
+  const catalogSignal = (signal?: AbortSignal) => signal ? AbortSignal.any([abort.signal, signal]) : abort.signal;
+  const legacyNamRankings = new WeakMap<AbortSignal, Promise<z.infer<typeof toneSchema>[]>>();
+  async function legacyTrending(slot: 1 | 2 | 3, signal: AbortSignal) {
+    const load = async () => {
+      const result = await send(catalogPage(toneSchema), `/catalog/feed${params({ feed: "trending", slot })}`,
+        { signal: catalogSignal(signal), timeout: 30000 });
+      return result.data;
+    };
+    if (slot !== 1) return load();
+    const pending = legacyNamRankings.get(signal) ?? load();
+    legacyNamRankings.set(signal, pending);
+    return pending;
+  }
   const catalog: CatalogService = {
-    session: () => send(nativeSessionSchema, "/catalog/session"),
-    async authorize(signal, selection) {
-      const popup = window.open("", "_blank", "popup,width=960,height=760");
-      if (!popup) throw new Error("Allow pop-ups for ToanWood to open TONE3000.");
-      try {
-        const { url } = await send(z.object({ url: z.url() }), "/catalog/authorize", { data: selection ?? {} });
-        signal.throwIfAborted();
-        popup.location.replace(url);
-        do {
-          await sleep(400, signal);
-          const state = await send(nativeSessionSchema, "/catalog/session");
-          if (state.error) throw new Error(state.error);
-          if (!state.busy) return state.tone_id ?? null;
-        } while (!signal.aborted);
-        signal.throwIfAborted();
-        return null;
-      } finally {
-        popup.close();
-        if (signal.aborted) send(z.unknown(), "/catalog/cancel", { data: {} }).catch(() => {});
-      }
-    },
-    async feed(slot, feed, page) {
-      const result = await send(catalogPage(toneSchema), `/catalog/feed${params({ feed, page, ...(slot === undefined ? {} : { slot }) })}`);
-      return { data: result.data, more: page < (result.total_pages ?? 1) };
-    },
-    async trending(signal) {
-      const request = AbortSignal.any([abort.signal, signal]);
-      const schema = z.object({ data: z.array(toneSchema), busy: z.optional(z.boolean()) });
+    async session(signal) {
+      const request = catalogSignal(signal);
       while (true) {
-        const result = await send(schema, "/catalog/trending", { signal: request, timeout: 30000 });
-        if (!result.busy) return result.data;
+        const state = await send(nativeSessionSchema, "/catalog/session", { signal: request });
+        if (!state.busy) return state.user ?? null;
         await sleep(250, request);
       }
     },
-    tone: id => send(toneSchema, `/catalog/tone${params({ id })}`),
-    models: (tone, architecture, page) => send(catalogPage(modelSchema), `/catalog/models${params({ tone: tone.id, architecture, page })}`),
+    async authorize(signal) {
+      const popup = window.open("", "_blank", "popup,width=960,height=760");
+      if (!popup) throw new Error("Allow pop-ups for ToanWood to open TONE3000.");
+      const request = catalogSignal(signal);
+      let launched = false;
+      try {
+        const user = await catalog.session(request);
+        request.throwIfAborted();
+        const { url } = await send(z.object({ url: z.url() }), "/catalog/authorize", { data: user ? { architecture: "2" } : {} });
+        launched = true;
+        request.throwIfAborted();
+        popup.location.replace(url);
+        while (true) {
+          await sleep(400, request);
+          const state = await send(nativeSessionSchema, "/catalog/session", { signal: request });
+          if (state.error) throw new Error(state.error);
+          if (!state.busy) return state.tone_id ?? null;
+        }
+      } finally {
+        popup.close();
+        if (launched && request.aborted) send(z.unknown(), "/catalog/cancel", { data: {} }).catch(() => {});
+      }
+    },
+    async trending(gear, signal) {
+      const result = await send(catalogPage(toneSchema), `/catalog/trending${params({ gear })}`, { signal: catalogSignal(signal), timeout: 30000 });
+      if (result.data.every(tone => matchesTrendingGear(tone, gear))) return result.data;
+      // Earlier servers ignore the gear parameter but support scoped feeds by rig slot.
+      const slot = gear === "cab" ? 2 : gear === "space" ? 3 : 1;
+      if (gear === "outboard" || gear === "experimental") {
+        throw new Error("Update ToanWood Local to see the Outboard and Experimental rankings.");
+      }
+      return (await legacyTrending(slot, signal)).filter(tone => matchesTrendingGear(tone, gear));
+    },
+    tone: (id, signal) => send(toneSchema, `/catalog/tone${params({ id })}`, { signal: catalogSignal(signal) }),
+    models: (tone, architecture, page, signal) => send(catalogPage(modelSchema), `/catalog/models${params({ tone: tone.id, architecture, page })}`, { signal: catalogSignal(signal) }),
     signout: () => send(z.unknown(), "/catalog/signout", { data: {} }),
   };
 

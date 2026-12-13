@@ -5,7 +5,16 @@ export const OUTPUT = "__output__";
 export const NAM_SLOT = 1;
 
 type Parameter = { key: string; label: string; min: number; max: number; step: number; value: number; unit?: string };
-type Effect = { type: string; label: string; group: string; slot?: Slot; controls?: Parameter[] };
+export type PortDirection = "input" | "output";
+type PortLabels = readonly (string | null)[];
+type Effect = {
+  type: string; label: string; group: string; slot?: Slot; controls?: Parameter[];
+  ports?: Partial<Record<PortDirection, PortLabels>>;
+  switchPort?: PortDirection;
+};
+
+const singlePort = [null] as const;
+const abPorts = ["A", "B"] as const;
 
 const feedback: Parameter = { key: "feedback", label: "Feedback", min: 0, max: .9, step: .01, value: .3 };
 const modRate: Parameter = { key: "rate", label: "Rate", min: .01, max: 10, step: .01, value: .5, unit: "Hz" };
@@ -47,13 +56,23 @@ export const effects: Effect[] = [
   { type: "reverb_room", label: "Room Reverb", group: "Time",
     controls: [{ key: "decay", label: "Decay", min: 0, max: 1, step: .01, value: .5 }, { ...mix, value: .22 }] },
   { type: "splitter", label: "Split", group: "Routing" },
-  { type: "mixer", label: "Mixer", group: "Routing",
+  { type: "ab_select", label: "A/B Pedal", group: "Routing", ports: { input: abPorts, output: ["Output"] }, switchPort: "input" },
+  { type: "mixer", label: "Mixer", group: "Routing", ports: { input: [null, null, null, null] },
     controls: [{ key: "masterLevel", label: "Level", min: -36, max: 12, step: .5, value: 0, unit: "dB" }] },
 ];
 const nam: Effect = { type: "nam", label: "NAM capture", group: "NAM tones", slot: NAM_SLOT };
+const abOutputSwitch: Effect = {
+  type: "ab_switch", label: "A/B Output Switch", group: "Routing", ports: { output: abPorts }, switchPort: "output",
+};
 
 export function definition(node: EffectNode) {
+  if (node.type === abOutputSwitch.type) return abOutputSwitch;
   return node.type === nam.type ? nam : effects.find(effect => effect.type === node.type);
+}
+
+export function ports(node: EffectNode, direction: PortDirection): PortLabels {
+  if ((direction === "input" && node.id === INPUT) || (direction === "output" && node.id === OUTPUT)) return [];
+  return definition(node)?.ports?.[direction] ?? singlePort;
 }
 
 export function makeEffect(type: string, id: string, x: number, y: number): EffectNode | undefined {
@@ -65,8 +84,8 @@ export function makeEffect(type: string, id: string, x: number, y: number): Effe
   };
 }
 
-export function wire(from: string, to: string, toPort = 0): EffectEdge {
-  return { from, to, fromPort: 0, toPort, gain: 1 };
+export function wire(from: string, to: string, toPort = 0, fromPort = 0): EffectEdge {
+  return { from, to, fromPort, toPort, gain: 1 };
 }
 
 export function edgeId({ from, to, fromPort, toPort }: EffectEdge) {
@@ -93,7 +112,7 @@ function bypassNode(edges: EffectEdge[], id: string) {
 
 export function splitCable(edges: EffectEdge[], insertion: EffectEdge, id: string) {
   return edges.flatMap(edge => edge !== insertion ? [edge] : [
-    { ...wire(edge.from, id), fromPort: edge.fromPort },
+    wire(edge.from, id, 0, edge.fromPort),
     { ...wire(id, edge.to, edge.toPort), gain: edge.gain },
   ]);
 }
@@ -137,9 +156,13 @@ export function audioGraphKey(graph: EffectGraph) {
   return JSON.stringify([graph.edges, graph.nodes.map(({ id, type, enabled, params }) => [id, type, enabled, params])]);
 }
 
-export function canConnect(graph: EffectGraph, source: string, target: string, port: number) {
-  if (source === OUTPUT || target === INPUT || source === target ||
-    graph.edges.some(edge => edge.from === source && edge.to === target && edge.toPort === port)) return false;
+export function canConnect(graph: EffectGraph, source: string, target: string, toPort: number, fromPort = 0) {
+  const from = graph.nodes.find(node => node.id === source);
+  const to = graph.nodes.find(node => node.id === target);
+  if (!from || !to || source === target ||
+    !Number.isInteger(fromPort) || fromPort < 0 || fromPort >= ports(from, "output").length ||
+    !Number.isInteger(toPort) || toPort < 0 || toPort >= ports(to, "input").length ||
+    graph.edges.some(edge => edge.from === source && edge.to === target && edge.toPort === toPort && edge.fromPort === fromPort)) return false;
   const visited = new Set<string>();
   const next = [target];
   while (next.length) {

@@ -9,6 +9,7 @@ struct Incoming {
     source: usize,
     gain: [f32; 2],
     delay: Option<([DelayLine; 2], f32)>,
+    active: bool,
 }
 struct Stage {
     effect: Effect,
@@ -65,6 +66,7 @@ impl Graph {
                 let mixer = node.kind == "mixer";
                 let mut gain = [edge.gain; 2];
                 let mut delay = None;
+                let mut active = true;
                 let port = edge.to_port;
                 if mixer && port > 15 {
                     return Err("mixer input port exceeds 15".into());
@@ -89,10 +91,31 @@ impl Graph {
                         ));
                     }
                 }
+                if node.kind == "ab_select" {
+                    if port > 1 {
+                        return Err("A/B pedal input must be A or B".into());
+                    }
+                    let active_port = usize::from(node.enabled && node.p("input", 0.0) > 0.5);
+                    active &= port == active_port;
+                } else if node.kind == "ab_switch" && port != 0 {
+                    return Err("A/B output switch has only one input port".into());
+                }
+                let source_node = &graph.nodes[source];
+                if source_node.kind == "ab_switch" {
+                    if edge.from_port > 1 {
+                        return Err("A/B output switch output must be A or B".into());
+                    }
+                    let active_port =
+                        usize::from(source_node.enabled && source_node.p("output", 0.0) > 0.5);
+                    active &= edge.from_port == active_port;
+                } else if source_node.kind == "ab_select" && edge.from_port != 0 {
+                    return Err("A/B pedal has only one output port".into());
+                }
                 incoming.push(Incoming {
                     source,
-                    gain,
+                    gain: if active { gain } else { [0.0; 2] },
                     delay,
+                    active,
                 });
             }
             if i == input && !incoming.is_empty() {
@@ -124,7 +147,6 @@ impl Graph {
         // Decide before processing starts. Stateful models need both histories
         // after any stage that can make the channels differ.
         let mut mono_outputs = vec![false; routes.len()];
-        let mut latencies = vec![0; routes.len()];
         let mut stages: Vec<Option<Stage>> = (0..routes.len()).map(|_| None).collect();
         let mut nam_budget = NAM_RIG_BUDGET;
         for &index in &order {
@@ -137,19 +159,32 @@ impl Graph {
             let effect = Effect::with_input(node, library, mono, &mut nam_budget)
                 .map_err(|e| format!("{}: {e}", node.label))?;
             mono_outputs[index] = mono && effect.preserves_mono();
-            latencies[index] = incoming
-                .iter()
-                .map(|edge| latencies[edge.source])
-                .max()
-                .unwrap_or(0)
-                + effect.latency_frames();
             stages[index] = Some(Stage {
                 effect,
                 incoming,
                 output: [[0.0; 2]; BLOCK],
             });
         }
-        let stages: Vec<_> = stages.into_iter().map(Option::unwrap).collect();
+        let mut stages: Vec<_> = stages.into_iter().map(Option::unwrap).collect();
+        // The full graph has been checked, including branches that could become
+        // active after switching. Now drop closed A/B routes from the DSP plan.
+        let mut has_signal = vec![false; stages.len()];
+        let mut latencies = vec![0; stages.len()];
+        for &index in &order {
+            let stage = &mut stages[index];
+            let root = stage.incoming.is_empty();
+            stage
+                .incoming
+                .retain(|edge| edge.active && has_signal[edge.source]);
+            has_signal[index] = root || !stage.incoming.is_empty();
+            latencies[index] = stage
+                .incoming
+                .iter()
+                .map(|edge| latencies[edge.source])
+                .max()
+                .unwrap_or(0)
+                + stage.effect.latency_frames();
+        }
         let mut audible = vec![false; stages.len()];
         audible[output] = true;
         for &index in order.iter().rev() {
@@ -427,6 +462,141 @@ mod tests {
             gain: 1.0,
         });
         assert!(Graph::new(&graph, &library).is_err());
+    }
+
+    #[test]
+    fn existing_ab_output_switches_still_select_an_output() {
+        let library = Library::workspace();
+        let mut signal = SignalGraph::chain([Node::new("switch", "ab_switch", "A/B Pedal", &[])]);
+        signal.edges[1].gain = 0.25;
+        let mut output_b = signal.edges[1].clone();
+        output_b.from_port = 1;
+        output_b.gain = 0.75;
+        signal.edges.push(output_b);
+        let input = [[0.5, -1.0]; BLOCK];
+        let mut output = [[0.0; 2]; BLOCK];
+
+        let mut graph = Graph::new(&signal, &library).unwrap();
+        graph.process(&input, &mut output);
+        assert_eq!(output, [[0.125, -0.25]; BLOCK]);
+
+        signal.nodes[1].params.insert("output".into(), 1.0);
+        let mut graph = Graph::new(&signal, &library).unwrap();
+        graph.process(&input, &mut output);
+        assert_eq!(output, [[0.375, -0.75]; BLOCK]);
+
+        signal.nodes[1].enabled = false;
+        let mut graph = Graph::new(&signal, &library).unwrap();
+        graph.process(&input, &mut output);
+        assert_eq!(output, [[0.125, -0.25]; BLOCK]);
+
+        signal.edges[2].from_port = 2;
+        assert!(Graph::new(&signal, &library).is_err());
+        signal.edges[2].from_port = 1;
+        signal.edges[0].to_port = 1;
+        assert!(Graph::new(&signal, &library).is_err());
+    }
+
+    #[test]
+    fn ab_pedal_selects_one_input_and_bypasses_through_a() {
+        let library = Library::workspace();
+        let mut signal = SignalGraph::chain([Node::new("switch", "ab_select", "A/B Pedal", &[])]);
+        signal.edges[0].gain = 0.25;
+        let mut input_b = signal.edges[0].clone();
+        input_b.to_port = 1;
+        input_b.gain = 0.75;
+        signal.edges.push(input_b);
+        let input = [[0.5, -1.0]; BLOCK];
+        let mut output = [[0.0; 2]; BLOCK];
+
+        let cases = [(false, true, 0.25), (true, true, 0.75), (true, false, 0.25)];
+        for (select_b, enabled, gain) in cases {
+            let selection = f32::from(u8::from(select_b));
+            signal.nodes[1].params.insert("input".into(), selection);
+            signal.nodes[1].enabled = enabled;
+            let mut graph = Graph::new(&signal, &library).unwrap();
+            graph.process(&input, &mut output);
+            assert_eq!(output, [[0.5 * gain, -gain]; BLOCK]);
+        }
+
+        signal.edges[2].to_port = 2;
+        assert!(Graph::new(&signal, &library).is_err());
+        signal.edges[2].to_port = 1;
+        signal.edges[1].from_port = 1;
+        assert!(Graph::new(&signal, &library).is_err());
+    }
+
+    #[test]
+    fn ab_input_prunes_the_unselected_branch_until_it_has_another_output_path() {
+        let library = Library::workspace();
+        let mut signal: SignalGraph = serde_json::from_value(serde_json::json!({
+            "nodes":[
+                {"id":"__input__","type":"input"},
+                {"id":"shared","type":"gain"},
+                {"id":"pitch","type":"pitch_shift","params":{"semitones":7}},
+                {"id":"pedal","type":"ab_select"},
+                {"id":"__output__","type":"output"}
+            ],
+            "edges":[
+                {"from":"__input__","to":"shared"},
+                {"from":"shared","to":"pedal"},
+                {"from":"shared","to":"pitch"},
+                {"from":"pitch","to":"pedal","toPort":1},
+                {"from":"pedal","to":"__output__"}
+            ]
+        }))
+        .unwrap();
+        let mut graph = Graph::new(&signal, &library).unwrap();
+        assert_eq!(graph.order, [0, 1, 3, 4]);
+        assert_eq!(graph.latency_frames(), 0);
+        let input = [[0.25, -0.5]; BLOCK];
+        let mut output = [[0.0; 2]; BLOCK];
+        graph.process(&input, &mut output);
+        assert_eq!(output, input);
+
+        signal.nodes[3].params.insert("input".into(), 1.0);
+        let graph = Graph::new(&signal, &library).unwrap();
+        assert_eq!(graph.order, [0, 1, 2, 3, 4]);
+        assert_eq!(graph.latency_frames(), pitch_shift::LATENCY_FRAMES);
+
+        signal.nodes[3].params.insert("input".into(), 0.0);
+        let mut independent_route = signal.edges[4].clone();
+        independent_route.from = "pitch".into();
+        signal.edges.push(independent_route);
+        let graph = Graph::new(&signal, &library).unwrap();
+        assert_eq!(graph.order, [0, 1, 2, 3, 4]);
+        assert_eq!(graph.latency_frames(), pitch_shift::LATENCY_FRAMES);
+
+        signal.edges[2].from = "pedal".into();
+        assert!(Graph::new(&signal, &library).is_err());
+    }
+
+    #[test]
+    fn ab_output_prunes_an_unfed_branch_even_when_it_connects_to_the_output() {
+        let library = Library::workspace();
+        let mut signal: SignalGraph = serde_json::from_value(serde_json::json!({
+            "nodes":[
+                {"id":"__input__","type":"input"},
+                {"id":"pedal","type":"ab_switch"},
+                {"id":"pitch","type":"pitch_shift","params":{"semitones":7}},
+                {"id":"__output__","type":"output"}
+            ],
+            "edges":[
+                {"from":"__input__","to":"pedal"},
+                {"from":"pedal","to":"__output__"},
+                {"from":"pedal","to":"pitch","fromPort":1},
+                {"from":"pitch","to":"__output__"}
+            ]
+        }))
+        .unwrap();
+        let graph = Graph::new(&signal, &library).unwrap();
+        assert_eq!(graph.order, [0, 1, 3]);
+        assert_eq!(graph.latency_frames(), 0);
+
+        signal.nodes[1].params.insert("output".into(), 1.0);
+        let graph = Graph::new(&signal, &library).unwrap();
+        assert_eq!(graph.order, [0, 1, 2, 3]);
+        assert_eq!(graph.latency_frames(), pitch_shift::LATENCY_FRAMES);
     }
 
     #[test]

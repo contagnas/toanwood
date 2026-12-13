@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { DragEvent } from "react";
 import { z } from "zod/mini";
-import { SLOTS } from "./tone3000.ts";
+import { CatalogToneRow, type CatalogTone } from "./catalog.tsx";
+import { captureSlot } from "./tone3000.ts";
 import { errorMessage, slotSchema, type CaptureDestination, type Engine, type Perform, type Slot } from "./types.ts";
 
 const base = new URL("https://toanwood.com/starter-tones/");
@@ -44,7 +45,7 @@ async function getCatalog(signal: AbortSignal) {
 }
 
 async function getFile(tone: StarterTone, variant: StarterTone["variants"][number], signal: AbortSignal) {
-  const extension = SLOTS[tone.slot].format === "nam" ? "nam" : "wav";
+  const extension = tone.slot < 2 ? "nam" : "wav";
   const response = await fetch(new URL(`files/${variant.sha256}.${extension}`, base), { credentials: "omit", signal });
   if (!response.ok) throw new Error("Could not download this starter tone.");
   if (Number(response.headers.get("content-length")) > maxCaptureBytes) throw new Error("This starter tone is too large.");
@@ -102,67 +103,85 @@ function CaptureRow({ tone, ...actions }: UseCapture & { tone: StarterTone }) {
 }
 
 const namGroups = ["Amp with Cab", "Pedal", "Amp", "Outboard", "Studio", "Other"];
-function namGroup(tone: StarterTone) {
-  const gear = tone.gear?.replaceAll("-", "_");
+function namGroup(sourceGear: string | undefined, slot: Slot) {
+  const gear = sourceGear?.replaceAll("-", "_");
   switch (gear) {
     case "amp": return "Amp";
     case "amp_cab": case "full_rig": return "Amp with Cab";
     case "pedal": return "Pedal";
     case "outboard": return "Outboard";
     case "studio": return "Studio";
-    case undefined: return tone.slot === 0 ? "Pedal" : "Amp";
+    case "cab": return "Cabinet";
+    case undefined: return slot === 0 ? "Pedal" : "Amp";
     case "": return "Other";
     default: return gear.charAt(0).toUpperCase() + gear.slice(1);
   }
 }
 
-export function CaptureLibrary({ query, catalog, retry, ...actions }: UseCapture & {
-  query: string; catalog: CatalogState; retry(): void;
+export function CaptureLibrary({ query, catalog, retry, catalogTones, addTone, ...actions }: UseCapture & {
+  query: string; catalog: CatalogState; retry(): void; catalogTones: CatalogTone[]; addTone(entry: CatalogTone): void;
 }) {
   const tones = catalog.kind === "ready" ? catalog.tones : [];
   const matchGroup = (group: string) => `nam ${group === "Amp" ? "Amps" : group}`.toLowerCase().includes(query);
+  const matchCatalogTone = ({ tone }: CatalogTone) => [tone.title, tone.user.username, "tone3000"]
+    .some(value => value.toLowerCase().includes(query));
   const showBundled = matchGroup("Amp with Cab") || starterNamName.toLowerCase().includes(query);
   const groups = new Map<string, StarterTone[]>();
   for (const tone of tones) {
     if (tone.slot >= 2) continue;
-    const group = namGroup(tone);
+    const group = namGroup(tone.gear, tone.slot);
     if (!matchGroup(group) && !matches(tone, query)) continue;
     const entries = groups.get(group) ?? [];
     entries.push(tone);
     groups.set(group, entries);
   }
-  const allGroups = new Set([...namGroups, ...groups.keys()]);
-  const visibleNam = showBundled || groups.size > 0;
+  const catalogGroups = new Map<string, CatalogTone[]>();
+  for (const entry of catalogTones) {
+    if (captureSlot(entry.tone) !== 1) continue;
+    const group = namGroup(entry.tone.gear, 1);
+    if (!matchGroup(group) && !matchCatalogTone(entry)) continue;
+    const entries = catalogGroups.get(group) ?? [];
+    entries.push(entry);
+    catalogGroups.set(group, entries);
+  }
+  const allGroups = new Set([...namGroups, ...groups.keys(), ...catalogGroups.keys()]);
+  const visibleNam = showBundled || groups.size > 0 || catalogGroups.size > 0;
   const sorted = (list: StarterTone[]) => list.toSorted((a, b) => a.title.localeCompare(b.title));
+  const catalogRows = (entries: CatalogTone[], group: string) => entries.map(entry =>
+    <CatalogToneRow key={`tone3000-${entry.tone.id}`} entry={entry} group={group} busy={actions.busy} add={addTone} />);
   const irGroups = ([2, 3] as const).flatMap(slot => {
     const title = slot === 2 ? "Cabinet" : "Reverb";
     const matchingType = `${title} IR`.toLowerCase().includes(query);
     const entries = tones.filter(tone => tone.slot === slot && (matchingType || matches(tone, query)));
-    return matchingType || entries.length ? [{ slot, title, entries }] : [];
+    const remote = catalogTones.filter(entry => captureSlot(entry.tone) === slot && (matchingType || matchCatalogTone(entry)));
+    return matchingType || entries.length || remote.length ? [{ slot, title, entries, remote }] : [];
   });
   return <>
     {visibleNam && <section className="capture-library" aria-labelledby="nam-library-title">
     <h3 id="nam-library-title">NAM</h3>
     {[...allGroups].map(group => {
       const entries = groups.get(group) ?? [];
+      const remote = catalogGroups.get(group) ?? [];
       const bundled = group === "Amp with Cab" && showBundled;
-      if (!entries.length && !bundled) return null;
+      if (!entries.length && !remote.length && !bundled) return null;
       return <details className="capture-subgroup" key={group} open={query.length > 0 || undefined}>
         <summary>{group === "Amp" ? "Amps" : group}</summary>
         <ul className="nam-tone-list">
           {bundled && <li className="nam-tone"><CaptureButton {...actions}
             choice={{ title: starterNamName, slot: 1, load: loadStarterNam }} /></li>}
           {sorted(entries).map(tone => <CaptureRow key={tone.variants[0]?.sha256} tone={tone} {...actions} />)}
+          {catalogRows(remote, group)}
         </ul>
       </details>;
     })}
     </section>}
     {irGroups.length > 0 && <section className="capture-library" aria-labelledby="ir-library-title">
       <h3 id="ir-library-title">IR</h3>
-      {irGroups.map(({ slot, title, entries }) => <details className="capture-subgroup" key={slot} open={query.length > 0 || undefined}>
+      {irGroups.map(({ slot, title, entries, remote }) => <details className="capture-subgroup" key={slot} open={query.length > 0 || undefined}>
         <summary>{title}</summary>
-        {entries.length > 0 ? <ul className="nam-tone-list">
+        {entries.length > 0 || remote.length > 0 ? <ul className="nam-tone-list">
           {sorted(entries).map(tone => <CaptureRow key={tone.variants[0]?.sha256} tone={tone} {...actions} />)}
+          {catalogRows(remote, title)}
         </ul> : catalog.kind === "ready" && <p className="stage-note">Add an IR with Import IR or TONE3000.</p>}
       </details>)}
     </section>}

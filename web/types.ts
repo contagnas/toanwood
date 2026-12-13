@@ -5,8 +5,8 @@ export const slotSchema = z.union([z.literal(0), z.literal(1), z.literal(2), z.l
 export type Slot = z.infer<typeof slotSchema>;
 export const architectureSchema = z.enum(["1", "2"]);
 export type Architecture = z.infer<typeof architectureSchema>;
-export const feedSchema = z.enum(["trending", "latest", "favorited", "created", "downloaded"]);
-export type Feed = z.infer<typeof feedSchema>;
+export const trendingGears = ["amp-cab", "pedal", "amp", "outboard", "experimental", "cab", "space"] as const;
+export type TrendingGear = typeof trendingGears[number];
 export const namSizeSchema = z.enum(["full", "lite"]);
 export type NamSize = z.infer<typeof namSizeSchema>;
 
@@ -85,15 +85,13 @@ export type CaptureDestination = Target & {
   expected_revision?: number | undefined;
   keep_size?: boolean | undefined;
 };
-export type CatalogSelection = { slot?: Slot | undefined; architecture: Architecture };
 export type CatalogPage<T> = { data: T[]; total_pages?: number | undefined };
 export interface CatalogService {
-  session(): Promise<{ user?: CatalogUser | null | undefined; busy?: boolean | undefined; error?: string | null | undefined }>;
-  authorize(signal: AbortSignal, selection?: CatalogSelection): Promise<number | null>;
-  feed(slot: Slot | undefined, feed: Feed, page: number): Promise<{ data: Tone[]; more: boolean }>;
-  trending(signal: AbortSignal): Promise<Tone[]>;
-  tone(id: number | string): Promise<Tone>;
-  models(tone: Tone, architecture: Architecture, page: number): Promise<CatalogPage<Model>>;
+  session(signal: AbortSignal): Promise<CatalogUser | null>;
+  authorize(signal: AbortSignal): Promise<number | null>;
+  trending(gear: TrendingGear, signal: AbortSignal): Promise<Tone[]>;
+  tone(id: number, signal?: AbortSignal): Promise<Tone>;
+  models(tone: Tone, architecture: Architecture, page: number, signal?: AbortSignal): Promise<CatalogPage<Model>>;
   signout(): Promise<unknown>;
 }
 

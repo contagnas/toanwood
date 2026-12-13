@@ -6,7 +6,7 @@ import { z } from "zod/mini";
 import { createBrowserEngine } from "./browser.ts";
 import { createNativeEngine, nativeStateSchema } from "./local-server.ts";
 import { createInputMeters } from "./inputs.ts";
-import { directGraph, edgeId, INPUT, moveEffect, OUTPUT, removeEffects, signalPath, wire } from "./effect-graph.ts";
+import { canConnect, directGraph, edgeId, INPUT, makeEffect, moveEffect, OUTPUT, ports, removeEffects, signalPath, splitCable, wire } from "./effect-graph.ts";
 import { BLOCK } from "./worklet-types.ts";
 import { defaultConfig, type BrowserWorkspace, type Model, type Tone } from "./types.ts";
 
@@ -39,6 +39,49 @@ await test("moving an effect onto another cable rejoins its previous route", () 
     wire("delay", "amp"), { ...wire("amp", "mix", 2), gain: 0.8 },
     output, { ...wire(INPUT, "delay"), gain: 0.125 },
   ]);
+});
+
+await test("both A/B outputs can connect to the same input and keep their ports when split", () => {
+  const graph = directGraph();
+  graph.nodes.push({ id: "switch", type: "ab_switch", label: "A/B Output Switch", enabled: true, params: {} });
+  const outputA = wire("switch", OUTPUT);
+  const outputB = wire("switch", OUTPUT, 0, 1);
+  graph.edges = [wire(INPUT, "switch"), outputA];
+  assert.equal(canConnect(graph, "switch", OUTPUT, 0, 0), false);
+  assert.equal(canConnect(graph, "switch", OUTPUT, 0, 1), true);
+  assert.equal(canConnect(graph, "switch", OUTPUT, 0, 2), false);
+  graph.edges.push(outputB);
+  assert.deepEqual(splitCable(graph.edges, outputB, "delay"), [
+    wire(INPUT, "switch"), outputA, wire("switch", "delay", 0, 1), wire("delay", OUTPUT),
+  ]);
+});
+
+await test("the A/B pedal has separate destinations for A and B cables", () => {
+  const graph = directGraph();
+  const pedal = makeEffect("ab_select", "switch", 0, 0);
+  assert.ok(pedal);
+  assert.equal(pedal?.label, "A/B Pedal");
+  graph.nodes.push(pedal);
+  assert.deepEqual(ports(pedal, "input"), ["A", "B"]);
+  assert.deepEqual(ports(pedal, "output"), ["Output"]);
+  const inputA = wire(INPUT, "switch");
+  const inputB = wire(INPUT, "switch", 1);
+  graph.edges = [inputA, wire("switch", OUTPUT)];
+  assert.equal(canConnect(graph, INPUT, "switch", 0), false);
+  assert.equal(canConnect(graph, INPUT, "switch", 1), true);
+  assert.equal(canConnect(graph, INPUT, "switch", 2), false);
+  graph.edges.push(inputB);
+  assert.deepEqual(splitCable(graph.edges, inputB, "gain"), [
+    inputA, wire("switch", OUTPUT), wire(INPUT, "gain"), wire("gain", "switch", 1),
+  ]);
+});
+
+await test("instrument input and audio output only expose ports in their signal direction", () => {
+  const graph = directGraph();
+  graph.edges = [];
+  assert.equal(canConnect(graph, INPUT, OUTPUT, 0), true);
+  assert.equal(canConnect(graph, OUTPUT, INPUT, 0), false);
+  assert.equal(canConnect(graph, INPUT, "missing", 0), false);
 });
 
 await test("the native contract preserves distinct requested and active rigs", async () => {

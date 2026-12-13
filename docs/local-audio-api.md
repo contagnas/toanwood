@@ -112,7 +112,7 @@ so a delayed reply cannot replace newer state.
 | `POST /control` | Apply a control action and return the updated state |
 | `POST /capture?preset=0&scene=0&slot=1&node=amp&name=example.nam` | Import the raw NAM or WAV body into a graph node using `application/octet-stream` |
 | `GET /catalog/session` | TONE3000 account and pending authorization status |
-| `GET /catalog/trending` | One page of trending TONE3000 tones across all gear types for a signed-in account |
+| `GET /catalog/trending` | Up to 10 trending TONE3000 tones for a signed-in account. Supply `gear` to filter by gear type |
 | `POST /catalog/authorize` | Return the TONE3000 sign-in URL. Supply architecture to open the external picker, with an optional slot to restrict it |
 | `POST /catalog/cancel`, `POST /catalog/signout` | Cancel authorization or remove the saved account |
 | `GET /catalog/feed`, `/catalog/tone`, `/catalog/models` | Bounded catalog lists, tone details and model variants. Feed accepts an optional slot |

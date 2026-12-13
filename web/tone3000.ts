@@ -1,8 +1,7 @@
 import { z } from "zod/mini";
 import {
   apiErrorSchema, catalogPage, modelSchema, oauthCallbackSchema, parseStored, queryParams, toneSchema, userSchema,
-  type Architecture, type BrowserCapture, type CatalogSelection, type CatalogService,
-  type Feed, type Model, type Query, type Slot, type Tone,
+  type Architecture, type BrowserCapture, type CatalogService, type Model, type Query, type Tone, type TrendingGear,
 } from "./types.ts";
 
 const HOME = "https://www.tone3000.com";
@@ -10,14 +9,6 @@ const API = `${HOME}/api/v1`;
 const CLIENT_ID = "t3k_pub_dKgKYuVHFT_jXyTgeFjuz5gQbvfpH1Ha";
 const CALLBACK = new URL("./tone3000-callback.html", import.meta.url).href;
 const LOGIN_KEY = "toanwood.tone3000";
-const nam = { slot: 1, label: "NAM tones", gears: ["amp", "amp-cab", "pedal"], format: "nam" } as const;
-const cabinet = { slot: 2, label: "Cabinet", gears: ["cab"], format: "ir" } as const;
-const reverb = { slot: 3, label: "Reverb", gears: ["space"], format: "ir" } as const;
-export const SLOTS = [nam, nam, cabinet, reverb] as const;
-export const GEAR_LABELS: ReadonlyMap<string, string> = new Map([
-  ["pedal", "Pedal"], ["amp", "Amp head"], ["amp-cab", "Amp + cab"], ["full-rig", "Amp + cab"],
-  ["cab", "Cabinet"], ["space", "Reverb"],
-]);
 const LIMIT = 32 * 1024 * 1024;
 const tokenResponseSchema = z.object({
   access_token: z.string().check(z.minLength(1)), refresh_token: z.string().check(z.minLength(1)), expires_in: z.number(),
@@ -143,7 +134,17 @@ function base64url(bytes: Uint8Array) {
   return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-async function authorize(signal: AbortSignal, selection?: CatalogSelection) {
+async function session(signal: AbortSignal) {
+  if (!login()) return null;
+  try {
+    return await api(userSchema, "/user", {}, signal);
+  } catch (error) {
+    if (error instanceof SignInRequired) return null;
+    throw error;
+  }
+}
+
+async function authorize(signal: AbortSignal) {
   if (!crypto.subtle) throw new Error("TONE3000 sign-in requires HTTPS or localhost.");
   const popup = window.open("", "_blank", "popup,width=960,height=760");
   if (!popup) throw new Error("Allow pop-ups for ToanWood to open TONE3000.");
@@ -151,6 +152,7 @@ async function authorize(signal: AbortSignal, selection?: CatalogSelection) {
   const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
   const channel = new BroadcastChannel(`toanwood:tone3000:${state}`);
   try {
+    const user = await session(signal);
     const challenge = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
     signal.throwIfAborted();
     const url = new URL(`${API}/oauth/authorize`);
@@ -158,15 +160,9 @@ async function authorize(signal: AbortSignal, selection?: CatalogSelection) {
       client_id: CLIENT_ID, redirect_uri: CALLBACK, response_type: "code", state,
       code_challenge: challenge, code_challenge_method: "S256", menubar: "true",
     }).toString();
-    if (selection) {
+    if (user) {
       url.searchParams.set("prompt", "select_tone");
       url.searchParams.set("preview", "true");
-      if (selection.slot !== undefined) {
-        const { gears, format } = SLOTS[selection.slot];
-        url.searchParams.set("gears", gears.join("_"));
-        url.searchParams.set("format", format);
-        if (format === "nam") url.searchParams.set("architecture", selection.architecture);
-      }
     }
     const callback = await new Promise<z.infer<typeof oauthCallbackSchema>>((resolve, reject) => {
       const timeout = setTimeout(() => finish(new Error("TONE3000 sign-in timed out.")), 300000);
@@ -200,32 +196,21 @@ async function authorize(signal: AbortSignal, selection?: CatalogSelection) {
   }
 }
 
-export function captureSlot(tone: Tone): Slot | undefined {
+export function captureSlot(tone: Tone): 1 | 2 | 3 | undefined {
   if (tone.format === "nam") return 1;
   if (tone.format === "ir" && tone.gear === "cab") return 2;
   if (tone.format === "ir" && tone.gear === "space") return 3;
   return undefined;
 }
 
-async function feed(slot: Slot | undefined, name: Feed, page: number) {
-  const gears = slot === undefined ? [] : SLOTS[slot].gears;
-  const byGear = (name === "trending" && gears.length > 0) || (name !== "latest" && gears.length === 1);
-  const filters = byGear ? gears : [undefined];
-  const paging: Query = name === "trending" || name === "latest" ? {} : { page, page_size: 100 };
-  const all = await Promise.all(filters.map(gear => api(catalogPage(toneSchema), `/tones/${name}`, gear ? { ...paging, gear } : paging)));
-  return {
-    data: all.flatMap(result => result.data).filter(tone => {
-      const capture = captureSlot(tone);
-      return capture !== undefined && (slot === undefined || capture === (slot === 0 ? 1 : slot));
-    }),
-    more: all.some(result => page < (result.total_pages ?? 1)),
-  };
+export function matchesTrendingGear(tone: Tone, gear: TrendingGear) {
+  return tone.gear === gear || (gear === "amp-cab" && tone.gear === "full-rig");
 }
 
-function models(tone: Tone, architecture: Architecture, page = 1, pageSize = 300) {
-  const params: Query = { tone_id: tone.id, page, page_size: pageSize };
+function models(tone: Tone, architecture: Architecture, page: number, signal?: AbortSignal) {
+  const params: Query = { tone_id: tone.id, page, page_size: 300 };
   if (tone.format === "nam") params.architecture = architecture;
-  return api(catalogPage(modelSchema), "/models", params);
+  return api(catalogPage(modelSchema), "/models", params, signal);
 }
 
 async function download(tone: Tone, model: Model, signal: AbortSignal): Promise<BrowserCapture> {
@@ -260,19 +245,12 @@ async function download(tone: Tone, model: Model, signal: AbortSignal): Promise<
 }
 
 export const browserCatalog: CatalogService & { download: typeof download } = {
-  session: async () => ({ user: login() ? await api(userSchema, "/user") : null }),
+  session,
   authorize,
-  feed,
-  async trending(signal) {
-    if (!login()) return [];
-    try {
-      return (await api(catalogPage(toneSchema), "/tones/trending", {}, signal)).data;
-    } catch (error) {
-      if (error instanceof SignInRequired) return [];
-      throw error;
-    }
+  async trending(gear, signal) {
+    return (await api(catalogPage(toneSchema), "/tones/trending", { gear }, signal)).data;
   },
-  tone: id => api(toneSchema, `/tones/${id}`),
+  tone: (id, signal) => api(toneSchema, `/tones/${id}`, {}, signal),
   models,
   download,
   signout: async () => remember(null),

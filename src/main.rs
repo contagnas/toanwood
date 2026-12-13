@@ -335,12 +335,31 @@ fn run() -> Result<()> {
     if named_model.is_some() && args.values.contains_key("preset") {
         return Err("Choose either --nam or --preset".into());
     }
-    let use_workspace = matches!(
+    let local_audio = matches!(
         args.command,
         Command::Open | Command::Play | Command::Serve | Command::Launch
-    ) && !["archive", "nam", "ir", "reverb-ir"]
-        .iter()
-        .any(|flag| args.values.contains_key(*flag));
+    );
+    let mut audio_settings = local_audio.then(settings::AudioSettings::load);
+    if let Some(settings) = &mut audio_settings {
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        if std::env::var_os("PIPEWIRE_LATENCY").is_none_or(|value| value.is_empty()) {
+            let saved = settings.saved.config.buffer_frames as usize;
+            let default = if (32..=8192).contains(&saved) {
+                saved
+            } else {
+                BLOCK
+            };
+            let frames = args.integer("buffer-frames", default, 32, 8192)?;
+            // SAFETY: Startup is single-threaded here. Config validation can probe
+            // audio backends, so set the per-client hint before validating routing.
+            unsafe { std::env::set_var("PIPEWIRE_LATENCY", format!("{frames}/{SAMPLE_RATE}")) };
+        }
+        settings.validate_routing();
+    }
+    let use_workspace = local_audio
+        && !["archive", "nam", "ir", "reverb-ir"]
+            .iter()
+            .any(|flag| args.values.contains_key(*flag));
     let (workspace, saved) = if use_workspace {
         let (workspace, saved) = workspace::Workspace::load();
         (Some(workspace), saved)
@@ -397,7 +416,7 @@ fn run() -> Result<()> {
     }
     match args.command {
         Command::Open | Command::Play | Command::Serve | Command::Launch => {
-            let mut settings = settings::AudioSettings::load();
+            let mut settings = audio_settings.expect("local audio settings were loaded");
             let start = args.command == Command::Play || settings.has_saved_routing();
             let config = args.config(&settings.saved.config)?;
             let input_db = args.number("input-db", settings.saved.input_db, -36.0, 24.0)?;
