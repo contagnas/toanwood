@@ -48,11 +48,11 @@ impl PreparedNam {
     }
 
     pub(crate) fn validate_import(&self) -> Result<()> {
-        build_model(&self.file, false, NamSize::Full).map(drop)
+        build_model(&self.file, NamSize::Full).map(drop)
     }
 }
 
-// nam-rs 0.4.0 reserves scratch for 1024 frames even for smaller caller blocks.
+// nam-rs reserves scratch for 1024 frames even for smaller caller blocks.
 const NAM_BLOCK: usize = 1024;
 const MAX_HISTORY: usize = 192_000;
 
@@ -80,11 +80,15 @@ impl NamMemory {
         if kernel == 0 || dilation == 0 || history > MAX_HISTORY {
             return Err("Unsupported NAM convolution history".into());
         }
-        // Causal convolutions use a history ring and planar staging.
-        if kernel > 1 {
-            self.add(input * (2 * history + NAM_BLOCK + 1))?;
+        if history > 0 {
+            self.add(input * Self::history_storage(history))?;
         }
         Ok(history)
+    }
+
+    fn history_storage(history: usize) -> usize {
+        // Planar history with room for the next block, plus a settled snapshot.
+        2 * history + history.max(NAM_BLOCK)
     }
 
     fn model(&mut self, file: &NamModel) -> Result<usize> {
@@ -140,7 +144,7 @@ impl NamMemory {
                     self.add(256)?;
                     self.scratch(2 * channels + head)?;
                     self.conv(array.input_size, 1, 1)?;
-                    history += self.conv(head, array.head_kernel_size, 1)?;
+                    history += self.conv(head, array.head_kernel_size, array.head_dilation)?;
 
                     for (&kernel, &dilation) in array.kernel_sizes.iter().zip(&array.dilations) {
                         self.add(1024)?;
@@ -187,8 +191,11 @@ impl NamMemory {
                     let mut input = output_width;
                     for &kernel in &head.kernel_sizes {
                         self.add(128)?;
-                        self.conv(input, kernel, 1)?;
+                        history += self.conv(input, kernel, 1)?;
                         input = head.channels;
+                    }
+                    if history > MAX_HISTORY {
+                        return Err("Unsupported NAM convolution history".into());
                     }
                     output_width = head.out_channels;
                 } else {
@@ -214,9 +221,41 @@ impl NamMemory {
                     return Err("Unsupported NAM layer dimensions".into());
                 }
                 let hidden = config.hidden_size;
-                self.add(config.input_size + (8 * hidden + 128) * config.num_layers + hidden)?;
+                // nam-rs pads cells to eight lanes on x86-64 and four on aarch64.
+                let padded = hidden.next_multiple_of(8);
+                self.add(2 * hidden)?;
+                for layer in 0..config.num_layers {
+                    let input = if layer == 0 {
+                        config.input_size
+                    } else {
+                        hidden
+                    };
+                    let row = input + hidden;
+                    // Extra coefficient padding, gates, input, and recurrent state.
+                    let coefficient_padding = 4 * (padded - hidden) * (row + 1);
+                    let state_and_scratch = 10 * padded - 2 * hidden + row;
+                    self.add(coefficient_padding + state_and_scratch + 128)?;
+                }
                 Ok(1)
             }
+            ModelConfig::Linear(config) => {
+                let history = config.receptive_field.saturating_sub(1);
+                if history > MAX_HISTORY {
+                    return Err("Unsupported NAM convolution history".into());
+                }
+                self.add(Self::history_storage(history))?;
+                Ok(1)
+            }
+            ModelConfig::Sequential(config) => {
+                if !(1..=128).contains(&config.models.len()) {
+                    return Err("Unsupported NAM model count".into());
+                }
+                for model in &config.models {
+                    self.model(model)?;
+                }
+                Ok(1)
+            }
+            _ => Err("Unsupported NAM model architecture".into()),
         }
     }
 }
@@ -235,7 +274,7 @@ impl NamModels {
     }
 }
 
-fn build_model(file: &NamModel, warm: bool, size: NamSize) -> Result<Model> {
+fn build_model(file: &NamModel, size: NamSize) -> Result<Model> {
     // Check construction and the mono processing path before adding a model to
     // the session. Some malformed configurations assert inside the NAM runtime.
     std::panic::catch_unwind(|| -> Result<Model> {
@@ -250,15 +289,8 @@ fn build_model(file: &NamModel, warm: bool, size: NamSize) -> Result<Model> {
         if !samples.iter().all(|sample| sample.is_finite()) {
             return Err("NAM model produced non-finite samples".into());
         }
+        // Restore the settled state captured by Model::from_nam.
         model.reset();
-        if warm {
-            let frames = model.receptive_field().clamp(4800, 48000);
-            let mut silence = [0.0; BLOCK];
-            for start in (0..frames).step_by(BLOCK) {
-                silence.fill(0.0);
-                model.process_buffer(&mut silence[..(frames - start).min(BLOCK)]);
-            }
-        }
         Ok(model)
     })
     .map_err(|_| "Invalid NAM model configuration")?
@@ -282,11 +314,11 @@ impl Neural {
         let prepared = library.prepared_nam(id)?;
         prepared.charge(mono, budget)?;
         let size = NamSize::from_node(node);
-        let model = build_model(&prepared.file, true, size)?;
+        let model = build_model(&prepared.file, size)?;
         let models = if mono {
             NamModels::Mono(model)
         } else {
-            NamModels::Stereo([model, build_model(&prepared.file, true, size)?])
+            NamModels::Stereo([model, build_model(&prepared.file, size)?])
         };
         let mut filters = tone(
             node.p("bass", 0.0),
@@ -358,8 +390,8 @@ mod tests {
         .unwrap();
         let prepared = PreparedNam::parse(&bytes).unwrap();
         assert!(prepared.is_slimmable());
-        let full = build_model(&prepared.file, true, NamSize::Full).unwrap();
-        let lite = build_model(&prepared.file, true, NamSize::Lite).unwrap();
+        let full = build_model(&prepared.file, NamSize::Full).unwrap();
+        let lite = build_model(&prepared.file, NamSize::Lite).unwrap();
         assert_eq!(full.as_slimmable().unwrap().active_index(), 1);
         assert_eq!(lite.as_slimmable().unwrap().active_index(), 0);
 
@@ -390,8 +422,8 @@ mod tests {
         ];
         for bytes in files {
             let prepared = PreparedNam::parse(bytes).unwrap();
-            let mut scalar = build_model(&prepared.file, true, NamSize::Full).unwrap();
-            let mut planar = build_model(&prepared.file, true, NamSize::Full).unwrap();
+            let mut scalar = build_model(&prepared.file, NamSize::Full).unwrap();
+            let mut planar = build_model(&prepared.file, NamSize::Full).unwrap();
             let mut index = 0;
             for size in [128, 37, 128, 1, 128, 83, 128, 1024, 513, 128] {
                 let samples: Vec<_> = (index..index + size)
@@ -435,6 +467,35 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "Unsupported NAM memory requirements");
+    }
+
+    #[test]
+    fn sequential_models_charge_each_linear_child() {
+        let linear = serde_json::json!({
+            "version": "0.7.0", "architecture": "Linear",
+            "config": {"receptive_field": 2, "bias": false},
+            "weights": [0.5, 0.5],
+        });
+        let prepared = PreparedNam::parse(linear.to_string().as_bytes()).unwrap();
+        let mut sequential = serde_json::json!({
+            "version": "0.7.0", "architecture": "Sequential",
+            "config": {"models": [linear.clone(), linear]},
+            "weights": [],
+        });
+        let chain = PreparedNam::parse(sequential.to_string().as_bytes()).unwrap();
+        assert_eq!(chain.parsed_bytes, 2 * prepared.parsed_bytes);
+        assert!(chain.instance_bytes >= 2 * prepared.instance_bytes);
+        let mut model = build_model(&chain.file, NamSize::Full).unwrap();
+        let mut block = [1.0, 0.0, 0.0, 0.0];
+        model.process_buffer(&mut block);
+        assert_eq!(block, [0.25, 0.5, 0.25, 0.0]);
+
+        sequential["config"]["models"][1]["config"]["receptive_field"] =
+            serde_json::json!(MAX_HISTORY + 2);
+        let error = PreparedNam::parse(sequential.to_string().as_bytes())
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "Unsupported NAM convolution history");
     }
 
     #[test]
